@@ -1,41 +1,28 @@
 {
   "expo": {
-    "name": "Anaxios - Deducing Game",
-    "slug": "anaxios-deducing-game",
-    "version": "1.0.0",
+    "name": "Anaxios - Moderator",
+    "slug": "anaxios-moderator",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
-    "ios": {
-      "supportsTablet": true
-    },
-    "android": {
-      "package": "com.andrywinx.anaxios",
-      "adaptiveIcon": {
-        "backgroundColor": "#444d8f",
-        "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
-      },
-      "permissions": [
-        "android.permission.RECORD_AUDIO",
-        "android.permission.MODIFY_AUDIO_SETTINGS",
-        "android.permission.FOREGROUND_SERVICE",
-        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
-      ]
-    },
-    "web": {
-      "favicon": "./assets/favicon.png"
-    },
+    "userInterfaceStyle": "dark",
     "plugins": [
-      "expo-status-bar",
-      "expo-audio"
+      ["expo-image-picker", { "photosPermission": "Allow Anaxios to access your photos to set player and role pictures." }],
+      ["expo-audio", { "microphonePermission": "Allow Anaxios to use the microphone for the Reverse game." }]
     ],
-    "extra": {
-      "eas": {
-        "projectId": "989286e1-fcba-4da9-aaa8-39d870020c92"
+    "android": {
+      "package": "com.yourname.anaxiosmoderator",
+      "versionCode": 2,
+      "permissions": ["RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS"],
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#14162b"
       }
     },
-    "owner": "andrywinx"
+    "ios": {
+      "bundleIdentifier": "com.yourname.anaxiosmoderator",
+      "supportsTablet": true,
+      "buildNumber": "2"
+    }
   }
 }

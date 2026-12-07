@@ -8,7 +8,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { useKeepAwake } from 'expo-keep-awake';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
+import * as ExpoAudio from 'expo-audio';   // recording (Reverse game)
+import { WebView } from 'react-native-webview';   // reverses + plays the recordings (Reverse game)
 import { IMPOSTOR_CATEGORIES } from './impostorWords';
+import { REVERSE_CATEGORIES, REVERSE_LEVELS, reverseWordsFor } from './reverseWords';
 
 /* ---------- audio ---------- */
 // To change a sound later, just replace the file in assets/audio (keep the same file name).
@@ -108,6 +111,11 @@ const MUTE_KEY = 'ww_muted_v1';
 const SEED5_KEY = 'ww_roles_seed_v5';
 const SEED6_KEY = 'ww_roles_seed_v6';
 const SEED7_KEY = 'ww_roles_seed_v7';
+const SEED8_KEY = 'ww_roles_seed_v8';
+const SEED9_KEY = 'ww_roles_seed_v9';
+const PSEED2_KEY = 'ww_players_seed_v2';
+const SESSION_KEY = 'ww_session_v1';            // lets the app come back to where you were after the phone slept / the app was closed
+const SESSION_MAX_AGE = 12 * 60 * 60 * 1000;   // ...for up to 12 hours
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 // hasAction = wakes up at night. order = who is called first (lower = earlier).
@@ -130,6 +138,7 @@ const mk = (id, name, team, emoji, hasAction, order, targets, nightPrompt, desc,
   ratingGain: BASE_GAIN[id] ?? 10,
   winOnVote: id === 'jester',
   winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false,
+  perHolder: false, onDeathKill: false,
   ...extra,
 });
 const DEFAULT_ROLES = [
@@ -137,11 +146,11 @@ const DEFAULT_ROLES = [
     'An ordinary townsperson with no special power. Find the werewolves and vote them out.'),
   mk('doctor', 'Doctor', 'Townie', '🩺', true, 9, 1, 'Doctor, wake up. Who do you want to protect tonight?',
     'Each night, choose one player to protect from the werewolves.'),
-  mk('jester', 'Jester', 'Townie', '🃏', false, 50, 1, '',
-    'You want to be voted out! If the town votes you out you win — together with whichever team wins the game.'),
-  mk('avenger', 'Avenger', 'Townie', '🗡️', true, 12, 1, 'Avenger, wake up. You are dead — who do you want to take down with you?',
-    'After you die, on the next night you may choose one player to kill. This can be done only once.',
-    { uses: 1, actsWhenDead: true, canTargetSame: false }),
+  mk('jester', 'Jester', 'Neutral', '🃏', false, 50, 1, '',
+    'Neutral — you are neither Townie nor Villain. You want to be voted out! If the town votes you out you win — together with whichever team wins the game.'),
+  mk('avenger', 'Avenger', 'Townie', '🗡️', false, 50, 1, '',
+    'When you die — killed at night or voted out — you immediately choose one player to take down with you, before anything else happens. This can be done only once.',
+    { uses: 1, onDeathKill: true, canTargetSame: false }),
   mk('werewolf', 'Werewolf', 'Villain', '🐺', true, 4, 1, 'Werewolves, wake up. Who do you want to eliminate tonight?',
     'Each night, the werewolves agree on one player to eliminate. Blend in during the day.'),
   mk('police', 'Police', 'Townie', '👮', true, 2, 1, 'Police, wake up. Who do you want to silence tomorrow?',
@@ -149,8 +158,8 @@ const DEFAULT_ROLES = [
   mk('mayor', 'Mayor', 'Townie', '🎩', false, 50, 1, '',
     'Your vote counts as two votes during the day discussion and voting.'),
   mk('hunter', 'Hunter', 'Townie', '🤠', true, 7, 1, 'Hunter, wake up. Who do you want to shoot tonight?',
-    'Every night you can choose a player to kill. If you hit a Vampire you succeed. If you hit a Townie, you die the next night.',
-    { canTargetSame: false }),
+    'Every night you can choose a player to kill — each active Hunter picks one target. If you hit a Vampire you succeed. If you hit a Townie, you die the next night.',
+    { canTargetSame: false, perHolder: true }),
   mk('vampire', 'Vampire', 'Villain', '🧛', true, 5, 1, 'Vampire, wake up. Who do you want to bite tonight?',
     'Each night, bite one player to turn them into a vampire. Bitten players become your villain allies.'),
   mk('bodyguard', 'Bodyguard', 'Townie', '🕶️', true, 8, 1, 'Bodyguard, wake up. Who do you want to guard tonight?',
@@ -162,8 +171,8 @@ const DEFAULT_ROLES = [
   mk('veteran', 'Veteran', 'Townie', '💂', true, 1, 1, 'Veteran, wake up. Do you want to go on alert tonight?',
     'You can stay alert once. While on alert, any player who visits you that night will die. This can be done only once.',
     { selfAction: true, uses: 1 }),
-  mk('executioner', 'Executioner', 'Townie', '⚔️', false, 50, 1, '',
-    'You get a random target who must be voted out. If your target is voted out, you win (together with the winning team). If your target is killed at night, you become a Villager.',
+  mk('executioner', 'Executioner', 'Neutral', '⚔️', false, 50, 1, '',
+    'Neutral — you are neither Townie nor Villain. You get a random target who must be voted out. If your target is voted out, you win (together with the winning team). If your target is killed at night, you become a Villager.',
     { winOnTarget: true }),
   mk('retributionist', 'Retributionist', 'Townie', '🪦', true, 10, 1, 'Retributionist, wake up. Which dead player do you want to bring back to life?',
     'At night you can bring back to life a player who was voted out or killed, of your choice. This can be done only once.',
@@ -179,7 +188,7 @@ const normalizeRoles = (saved) => {
   DEFAULT_ROLES.forEach((r) => (defaults[r.id] = r));
   return saved.map((r) => {
     const d = defaults[r.id];
-    const base = d ? { ...d } : { hasAction: false, order: 50, targets: 1, nightPrompt: '', canTargetSame: true, ratingGain: 10, winOnVote: false, winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false };
+    const base = d ? { ...d } : { hasAction: false, order: 50, targets: 1, nightPrompt: '', canTargetSame: true, ratingGain: 10, winOnVote: false, winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false, perHolder: false, onDeathKill: false };
     return { ...base, ...r };
   });
 };
@@ -220,30 +229,30 @@ const pickImage = async () => {
   return res.canceled ? null : res.assets[0].uri;
 };
 
-// Builds the list of roles the moderator must wake up tonight.
-// A holder is included when: the role has a night action, the holder is alive (or dead for "acts when dead" roles like the
-// Avenger), has uses left, it is late enough in the game, and (for "picks a dead player" roles) someone has died.
+// Builds the list of roles the moderator must call tonight. EVERY role that is in the game is called — even when all its players
+// are dead, voted out, used up their power, or it is too early (e.g. Hexer on night 1) — so nobody can tell who is gone.
+// `holders` = players who can really act tonight, `all` = every player with the role, `ghost` = nobody can really act.
 const buildNightSteps = (assignments, night) => {
   const anyDead = assignments.some((a) => !a.alive);
   const map = {};
   assignments.forEach((a) => {
     const r = a.role;
-    if (!r.hasAction || a.doomed) return;
-    if (r.actsWhenDead ? a.alive : !a.alive) return;
-    if (r.uses > 0 && (a.used || 0) >= r.uses) return;
-    if (night < (r.startNight || 1)) return;
-    if (r.targetDead && !anyDead) return;
-    if (!map[r.id]) map[r.id] = { role: r, holders: [] };
-    map[r.id].holders.push(a.player);
+    if (!r.hasAction) return;
+    if (!map[r.id]) map[r.id] = { role: r, holders: [], all: [] };
+    map[r.id].all.push(a.player);
+    const can = !a.doomed && (r.actsWhenDead ? !a.alive : a.alive)
+      && !(r.uses > 0 && (a.used || 0) >= r.uses) && night >= (r.startNight || 1) && !(r.targetDead && !anyDead);
+    if (can) map[r.id].holders.push(a.player);
   });
-  return Object.values(map).sort((x, y) => (x.role.order ?? 50) - (y.role.order ?? 50));
+  return Object.values(map).map((st) => ({ ...st, ghost: st.holders.length === 0 })).sort((x, y) => (x.role.order ?? 50) - (y.role.order ?? 50));
 };
 
 const rnd = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
 // Works out everything that happens during a night. Pure function: returns the new assignments + a list of events
 // for the moderator's summary. actions = { roleId: [playerId] | ['none'] | ['self'] }.
-const resolveNight = (assignments, steps, actions, villagerRole) => {
+const resolveNight = (assignments, allSteps, actions, villagerRole) => {
+  const steps = allSteps.filter((st) => !st.ghost);   // ghost steps (dead / unavailable roles) have no effect
   const A = assignments.map((a) => ({ ...a }));
   const events = [];            // { kind: 'death' | 'info', text }
   const dead = new Set();       // players who die tonight
@@ -251,7 +260,7 @@ const resolveNight = (assignments, steps, actions, villagerRole) => {
   const byId = (id) => A.find((a) => a.player.id === id);
   const nm = (id) => (byId(id) ? byId(id).player.name : '?');
   const stepOf = (rid) => steps.find((st) => st.role.id === rid);
-  const picks = (rid) => (actions[rid] || []).filter((x) => x !== 'none');
+  const picks = (rid) => (stepOf(rid) ? (actions[rid] || []).filter((x) => x !== 'none') : []);   // a ghost step (dead / unavailable role) has no effect
   const kill = (id, text) => { if (dead.has(id)) return; dead.add(id); events.push({ kind: 'death', text }); };
   const info = (text) => events.push({ kind: 'info', text });
 
@@ -274,6 +283,13 @@ const resolveNight = (assignments, steps, actions, villagerRole) => {
   steps.forEach((st) => {
     const rid = st.role.id;
     if (rid === 'transporter' || rid === 'veteran') return;
+    if (rid === 'hunter') {   // each Hunter has their own target
+      picks('hunter').forEach((raw, i) => {
+        const h = st.holders[i];
+        if (h && alertVets.has(swap(raw)) && byId(h.id).alive && !dead.has(h.id)) kill(h.id, `💀 ${h.name} (${st.role.name}) visited the alert Veteran and died.`);
+      });
+      return;
+    }
     const t = rid === 'retributionist' ? picks(rid)[0] : tgt(rid);
     if (!t || !alertVets.has(t)) return;
     const holders = st.holders.filter((h) => byId(h.id).alive && !dead.has(h.id));
@@ -298,13 +314,19 @@ const resolveNight = (assignments, steps, actions, villagerRole) => {
     return true;
   };
   attack(tgt('werewolf'), 'werewolves', 'werewolf');
-  const shotId = tgt('hunter');
-  if (attack(shotId, 'Hunter', 'hunter') && byId(shotId).role.team === 'Townie') {
-    const hh = byId(stepOf('hunter').holders[0].id);
-    hh.doomed = true;
-    info(`🕯️ ${hh.player.name} (Hunter) shot a Townie and will die next night.`);
+  const hunterStep = stepOf('hunter');
+  if (hunterStep) {
+    picks('hunter').forEach((raw, i) => {   // the n-th target belongs to the n-th Hunter
+      const holder = hunterStep.holders[i];
+      const shot = swap(raw);
+      if (!holder || !byId(holder.id).alive || dead.has(holder.id)) return;
+      if (attack(shot, 'Hunter', 'hunter') && byId(shot).role.team === 'Townie') {
+        const hh = byId(holder.id);
+        hh.doomed = true;
+        info(`🕯️ ${hh.player.name} (Hunter) shot a Townie and will die next night.`);
+      }
+    });
   }
-  attack(tgt('avenger'), 'Avenger', 'avenger');
 
   // Hexer cures a Vampire (becomes a Villager). This happens before the bite.
   const hexId = tgt('hexer');
@@ -514,8 +536,9 @@ const RoleAvatar = ({ role, size = 48 }) => {
   return <Image source={ROLE_ASSETS.default} resizeMode="contain" style={{ width: size, height: size }} />;
 };
 
+const TEAM_COLOR = { Villain: '#7a1f2b', Neutral: '#8a6a14', Townie: '#1f6b4a' };
 const Tag = ({ team }) => (
-  <View style={[s.tag, { backgroundColor: team === 'Villain' ? '#7a1f2b' : '#1f6b4a' }]}>
+  <View style={[s.tag, { backgroundColor: TEAM_COLOR[team] || TEAM_COLOR.Townie }]}>
     <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>{team}</Text>
   </View>
 );
@@ -540,8 +563,14 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   // Impostor game settings + current round
   const [customWords, setCustomWords] = useState([]);
-  const [imp, setImp] = useState({ cats: {}, count: 1, hints: 3, seeMates: false, deal: null });
+  const [imp, setImp] = useState({ cats: {}, count: 1, hints: 3, seeCat: false, mins: 3, seeMates: false, deal: null });
   const seenWords = useRef(new Set());   // words already used this session (avoids repeats)
+  const [rev, setRev] = useState({ cats: {}, level: 'easy', word: null, category: null });   // Reverse game
+  const seenRev = useRef(new Set());
+  const [snapInit, setSnapInit] = useState(null);   // saved Werewolf-game state to restore after the app was closed / the phone slept
+  const snapGetter = useRef(null);
+  const persistTimer = useRef(null);
+  const latest = useRef({});
 
   useEffect(() => {
     (async () => {
@@ -561,9 +590,18 @@ export default function App() {
         let plist = p ? JSON.parse(p) : [];
         const pSeeded = await AsyncStorage.getItem(PSEED_KEY);
         if (!pSeeded) {
-          // first launch: start with 4 default players
-          if (plist.length === 0) plist = [1, 2, 3, 4].map((n) => ({ id: `default-${n}`, name: `Player ${n}`, photo: null }));
+          // first launch: start with 7 default players
+          if (plist.length === 0) plist = [1, 2, 3, 4, 5, 6, 7].map((n) => ({ id: `default-${n}`, name: `Player ${n}`, photo: null }));
           await AsyncStorage.setItem(PSEED_KEY, '1');
+        }
+        const pSeeded2 = await AsyncStorage.getItem(PSEED2_KEY);
+        if (!pSeeded2) {   // one-time: the untouched starter list of 4 grows to 7 players
+          const untouched = plist.length === 4 && plist.every((x, k) => x.id === `default-${k + 1}`);
+          if (plist.length === 0 || untouched) {
+            const old = Object.fromEntries(plist.map((x) => [x.id, x]));
+            plist = [1, 2, 3, 4, 5, 6, 7].map((n) => old[`default-${n}`] || { id: `default-${n}`, name: `Player ${n}`, photo: null });
+          }
+          await AsyncStorage.setItem(PSEED2_KEY, '1');
         }
         setPlayers(plist);
         let list = r ? normalizeRoles(JSON.parse(r)) : DEFAULT_ROLES;
@@ -611,7 +649,38 @@ export default function App() {
           DEFAULT_ROLES.forEach((d) => { if (!have.has(d.id)) list.push(d); });
           await AsyncStorage.setItem(SEED7_KEY, '1');
         }
+        const seeded8 = await AsyncStorage.getItem(SEED8_KEY);
+        if (!seeded8) {   // one-time: Hunter (one target per Hunter) and Avenger (revenge as soon as he dies) get their new rules
+          const defs = {};
+          DEFAULT_ROLES.forEach((d) => (defs[d.id] = d));
+          list = list.map((x) => (x.builtIn && (x.id === 'hunter' || x.id === 'avenger') ? { ...defs[x.id], icon: x.icon || null, ratingGain: x.ratingGain ?? defs[x.id].ratingGain } : x));
+          await AsyncStorage.setItem(SEED8_KEY, '1');
+        }
+        const seeded9 = await AsyncStorage.getItem(SEED9_KEY);
+        if (!seeded9) {   // one-time: Jester and Executioner become Neutral
+          list = list.map((x) => (x.builtIn && (x.id === 'jester' || x.id === 'executioner') ? { ...x, team: 'Neutral' } : x));
+          await AsyncStorage.setItem(SEED9_KEY, '1');
+        }
         setRoles(list);
+        // come back to where you were (the phone slept, or the system closed the app in the background)
+        try {
+          const ss = await AsyncStorage.getItem(SESSION_KEY);
+          const o = ss ? JSON.parse(ss) : null;
+          if (o && o.ts && Date.now() - o.ts < SESSION_MAX_AGE && o.screen && o.screen !== 'home') {
+            const bad = (['reveal', 'game'].includes(o.screen) && !o.game)
+              || (['imp-reveal', 'imp-play'].includes(o.screen) && !(o.imp && o.imp.deal))
+              || (o.screen === 'rev-play' && !(o.rev && o.rev.word));
+            if (!bad) {
+              if (o.selected) setSelected(o.selected);
+              if (o.counts) setCounts(o.counts);
+              if (o.imp) setImp(o.imp);
+              if (o.rev) setRev(o.rev);
+              if (o.game) setGame(o.game);
+              if (o.snap && o.screen === 'game') setSnapInit(o.snap);
+              setScreen(o.screen);
+            }
+          }
+        } catch (e) {}
       } catch (e) {}
       setLoaded(true);
     })();
@@ -623,10 +692,29 @@ export default function App() {
     Sound.playMusic();
     const sub = AppState.addEventListener('change', (st) => {
       if (st === 'active') { if (Sound.wanted && !Sound.muted) Sound.playMusic(); }
-      else Sound.pauseAll();
+      else { Sound.pauseAll(); persistNow(); }
     });
     return () => sub.remove();
   }, [loaded]);
+  // music: Impostor rounds use the day music, the Reverse game is silent (the microphone would pick the music up), the rest uses the main theme
+  useEffect(() => {
+    if (!loaded) return;
+    if (screen.indexOf('rev-') === 0) Sound.pauseMusic();
+    else if (screen.indexOf('imp-') === 0) Sound.setTrack('day');
+    else if (screen !== 'game') Sound.setTrack('main');
+  }, [screen, loaded]);
+  // save where we are (debounced) so the app can come back after the phone sleeps
+  latest.current = { loaded, screen, game, imp, rev, selected, counts, snapInit };
+  const persistNow = () => {
+    const L = latest.current;
+    if (!L.loaded) return;
+    let snap = null;
+    try { snap = snapGetter.current ? snapGetter.current() : null; } catch (e) {}
+    const data = { ts: Date.now(), screen: L.screen, game: L.game, imp: L.imp, rev: L.rev, selected: L.selected, counts: L.counts, snap: snap || (L.screen === 'game' ? L.snapInit : null) };
+    AsyncStorage.setItem(SESSION_KEY, JSON.stringify(data)).catch(() => {});
+  };
+  const schedulePersist = () => { clearTimeout(persistTimer.current); persistTimer.current = setTimeout(persistNow, 400); };
+  useEffect(() => { if (loaded) schedulePersist(); }, [screen, game, imp, rev, selected, counts, loaded]);
   // rating only ever goes up: gains = { playerId: points }
   const awardGains = (gains) => setPlayers((ps) => ps.map((p) => (gains[p.id] ? { ...p, rating: (p.rating || 0) + gains[p.id] } : p)));
   const toggleMute = () => {
@@ -655,7 +743,7 @@ export default function App() {
     const impIds = new Set(shuffle(selectedPlayers).slice(0, Math.min(imp.count, selectedPlayers.length)).map((p) => p.id));
     // every impostor gets their own random set of hints
     return {
-      word: pick.word, category: pick.category, seeMates: imp.seeMates, clockwise: Math.random() < 0.5,
+      word: pick.word, category: pick.category, seeMates: imp.seeMates, seeCat: !!imp.seeCat, mins: imp.mins || 3, clockwise: Math.random() < 0.5,
       cards: selectedPlayers.map((p) => {
         const isImp = impIds.has(p.id);
         return { player: p, impostor: isImp, hints: isImp ? shuffle(pick.hints).slice(0, Math.min(imp.hints, pick.hints.length)) : [] };
@@ -663,11 +751,41 @@ export default function App() {
       first: selectedPlayers[Math.floor(Math.random() * selectedPlayers.length)],
     };
   };
+  // Reverse game: pick a random word from the chosen categories
+  const startReverse = () => {
+    const pool = [];
+    const lvl = rev.level || 'easy';
+    const lvLabel = (id) => REVERSE_LEVELS.find((l) => l.id === id).label;
+    REVERSE_CATEGORIES.forEach((c) => { if (rev.cats[c.id]) reverseWordsFor(c, lvl).forEach((x) => pool.push({ word: x.w, category: `${c.name} · ${lvLabel(x.level)}` })); });
+    if (!pool.length) return;
+    let fresh = pool.filter((x) => !seenRev.current.has(x.word));
+    if (!fresh.length) { seenRev.current.clear(); fresh = pool; }
+    const pick = fresh[Math.floor(Math.random() * fresh.length)];
+    seenRev.current.add(pick.word);
+    setRev({ ...rev, word: pick.word, category: pick.category });
+    setScreen('rev-play');
+  };
   const startImpostor = () => { const d = dealImpostor(); if (d) { setImp({ ...imp, deal: d }); setScreen('imp-reveal'); } };
+
+  const revLevel = rev.level || 'easy';
+  const revCats = REVERSE_CATEGORIES.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji, words: reverseWordsFor(c, revLevel) }));
+  const revLevelPicker = (
+    <View style={{ marginBottom: 12 }}>
+      <Text style={[s.label, { marginLeft: 4 }]}>Difficulty</Text>
+      <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+        {REVERSE_LEVELS.map((l) => (
+          <TouchableOpacity key={l.id} onPress={() => setRev({ ...rev, level: l.id })} style={[s.chip, revLevel === l.id && s.chipTown]}>
+            <Text style={s.btnText}>{l.emoji} {l.label}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <Text style={[s.sub, { marginLeft: 4, marginTop: 6 }]}>{REVERSE_LEVELS.find((l) => l.id === revLevel).note}</Text>
+    </View>
+  );
 
   let body = null;
   if (!loaded) body = <View style={s.center}><Text style={s.sub}>Loading…</Text></View>;
-  else if (screen === 'home') body = <Home go={setScreen} onNew={() => { setSelected({}); setScreen('pick'); }} onImpostor={() => { setSelected({}); setScreen('imp-pick'); }} muted={muted} onToggleMute={toggleMute} />;
+  else if (screen === 'home') body = <Home go={setScreen} onNew={() => { setSelected({}); setScreen('pick'); }} onImpostor={() => { setSelected({}); setScreen('imp-pick'); }} onReverse={() => setScreen('rev-cat')} muted={muted} onToggleMute={toggleMute} />;
   else if (screen === 'library') body = <Library players={players} setPlayers={setPlayers} onBack={() => setScreen('home')} />;
   else if (screen === 'roles') body = <Roles roles={roles} setRoles={setRoles} onBack={() => setScreen('home')} />;
   else if (screen === 'pick') body = (
@@ -692,6 +810,7 @@ export default function App() {
           return others.length ? { ...a, target: others[Math.floor(Math.random() * others.length)].player.id } : a;
         });
         setGame({ assignments: withTargets });
+        setSnapInit(null);
         setScreen('reveal');
       }} />
   );
@@ -712,7 +831,7 @@ export default function App() {
   );
   else if (screen === 'imp-setup') body = (
     <ImpSetup n={selectedPlayers.length} count={Math.min(imp.count, selectedPlayers.length)} setCount={(c) => setImp({ ...imp, count: c })}
-      hints={imp.hints} setHints={(v) => setImp({ ...imp, hints: v })} seeMates={imp.seeMates} setSeeMates={(v) => setImp({ ...imp, seeMates: v })}
+      hints={imp.hints} setHints={(v) => setImp({ ...imp, hints: v })} mins={imp.mins || 3} setMins={(v) => setImp({ ...imp, mins: v })} seeCat={!!imp.seeCat} setSeeCat={(v) => setImp({ ...imp, seeCat: v })} seeMates={imp.seeMates} setSeeMates={(v) => setImp({ ...imp, seeMates: v })}
       onBack={() => setScreen('imp-cat')} onStart={startImpostor} />
   );
   else if (screen === 'imp-reveal' && imp.deal) body = (
@@ -721,7 +840,20 @@ export default function App() {
   else if (screen === 'imp-play' && imp.deal) body = (
     <ImpPlay deal={imp.deal} onAgain={startImpostor} onSettings={() => setScreen('imp-setup')} onExit={() => { setImp({ ...imp, deal: null }); setScreen('home'); }} />
   );
-  else if (screen === 'game' && game) body = <Game game={game} setGame={setGame} roles={roles} onExit={() => { setGame(null); setScreen('home'); }} onRematch={() => { setGame(null); setScreen('assign'); }} onAward={awardGains} />;
+  else if (screen === 'guide') body = <Guide roles={roles} onBack={() => setScreen('home')} />;
+  else if (screen === 'rev-cat') body = (
+    <ImpCategories title="Reverse Game" hideCustom custom={[]} cats={revCats} header={revLevelPicker} picked={rev.cats} setPicked={(m) => setRev({ ...rev, cats: m })} onSaveCustom={() => {}}
+      onBack={() => setScreen('home')} onNext={startReverse} />
+  );
+  else if (screen === 'rev-play' && rev.word) body = (
+    <ReverseGame word={rev.word} category={rev.category} onNewWord={startReverse} onCategory={() => setScreen('rev-cat')}
+      onExit={() => { setRev({ ...rev, word: null }); setScreen('home'); }} />
+  );
+  else if (screen === 'game' && game) body = (
+    <Game game={game} setGame={setGame} roles={roles} snap={snapInit}
+      registerSnap={(f) => { snapGetter.current = f; }} onPersist={schedulePersist}
+      onExit={() => { setSnapInit(null); setGame(null); setScreen('home'); }} onRematch={() => { setSnapInit(null); setGame(null); setScreen('assign'); }} onAward={awardGains} />
+  );
 
   if (loaded && screen === 'home') {
     return (
@@ -741,7 +873,7 @@ export default function App() {
 }
 
 /* ---------- home ---------- */
-function Home({ go, onNew, onImpostor, muted, onToggleMute }) {
+function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
   const zoom = useRef(new Animated.Value(0)).current;
   useEffect(() => {   // slow "breathing" zoom on the wallpaper
     const loop = Animated.loop(Animated.sequence([
@@ -758,12 +890,18 @@ function Home({ go, onNew, onImpostor, muted, onToggleMute }) {
       <TouchableOpacity onPress={onToggleMute} style={s.muteBtn} activeOpacity={0.8}>
         <Text style={{ fontSize: 20 }}>{muted ? '🔇' : '🔊'}</Text>
       </TouchableOpacity>
-      <View style={{ flex: 1, justifyContent: 'flex-end', padding: 20, paddingBottom: Platform.OS === 'ios' ? 194 : 178 }}>
+      <View style={{ flex: 1, justifyContent: 'flex-end', padding: 20, paddingBottom: Platform.OS === 'ios' ? 134 : 118 }}>
         <View>
-          <FadeUp delay={150} dy={30} style={{ alignItems: 'stretch' }}><Btn title="New Game" onPress={onNew} style={[s.wide, { backgroundColor: '#e0952b' }]} /></FadeUp>
-          <FadeUp delay={300} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Players Library" kind="ghost" onPress={() => go('library')} style={[s.wide, s.menuGhost]} /></FadeUp>
-          <FadeUp delay={450} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Available Roles" kind="ghost" onPress={() => go('roles')} style={[s.wide, s.menuGhost]} /></FadeUp>
-          <FadeUp delay={600} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Impostor" onPress={onImpostor} style={[s.wide, { backgroundColor: '#b3303f', marginBottom: 0 }]} /></FadeUp>
+          <FadeUp delay={150} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Werewolf Game" onPress={onNew} style={[s.wide, { backgroundColor: '#e0952b' }]} /></FadeUp>
+          <FadeUp delay={260} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Impostor Game" onPress={onImpostor} style={[s.wide, { backgroundColor: '#b3303f' }]} /></FadeUp>
+          <FadeUp delay={370} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Reverse Game" onPress={onReverse} style={[s.wide, { backgroundColor: '#2f8f83' }]} /></FadeUp>
+          <FadeUp delay={480} dy={30} style={{ alignItems: 'stretch' }}>
+            <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+              <View style={{ flex: 1 }}><Btn title="Players Library" kind="ghost" onPress={() => go('library')} style={s.menuGhost} /></View>
+              <View style={{ flex: 1 }}><Btn title="Available Roles" kind="ghost" onPress={() => go('roles')} style={s.menuGhost} /></View>
+            </View>
+          </FadeUp>
+          <FadeUp delay={590} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Guide" onPress={() => go('guide')} style={{ backgroundColor: '#6a4fd6' }} /></FadeUp>
         </View>
       </View>
     </View>
@@ -863,7 +1001,7 @@ function Roles({ roles, setRoles, onBack }) {
       { text: 'Delete', style: 'destructive', onPress: () => { setRoles(roles.filter((x) => x.id !== r.id)); setEditing(null); } },
     ]);
   };
-  const blank = { name: '', team: 'Townie', desc: '', icon: null, hasAction: false, order: 50, targets: 1, nightPrompt: '', canTargetSame: true, ratingGain: 10, winOnVote: false, winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false };
+  const blank = { name: '', team: 'Townie', desc: '', icon: null, hasAction: false, order: 50, targets: 1, nightPrompt: '', canTargetSame: true, ratingGain: 10, winOnVote: false, winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false, perHolder: false, onDeathKill: false };
   return (
     <View style={{ flex: 1 }}>
       <Header title="Available Roles" onBack={onBack} right={<TouchableOpacity onPress={() => setEditing(blank)}><Text style={s.link}>＋ Add</Text></TouchableOpacity>} />
@@ -897,9 +1035,9 @@ function Roles({ roles, setRoles, onBack }) {
                 <TextInput style={s.input} placeholder="Role name" placeholderTextColor="#777" value={editing.name} onChangeText={(t) => setEditing({ ...editing, name: t })} />
                 <Text style={s.label}>Category</Text>
                 <View style={{ flexDirection: 'row', gap: 10, marginBottom: 10 }}>
-                  {['Townie', 'Villain'].map((t) => (
+                  {['Townie', 'Villain', 'Neutral'].map((t) => (
                     <TouchableOpacity key={t} onPress={() => setEditing({ ...editing, team: t })}
-                      style={[s.chip, editing.team === t && (t === 'Townie' ? s.chipTown : s.chipVill)]}>
+                      style={[s.chip, editing.team === t && (t === 'Townie' ? s.chipTown : t === 'Villain' ? s.chipVill : s.chipNeut)]}>
                       <Text style={s.btnText}>{t}</Text>
                     </TouchableOpacity>
                   ))}
@@ -915,6 +1053,8 @@ function Roles({ roles, setRoles, onBack }) {
                 </View>
                 <SwitchRow title="Wins if voted out" sub="Like the Jester: shares the win with the winning team if voted out in the day"
                   value={editing.winOnVote} onChange={(v) => setEditing({ ...editing, winOnVote: v })} />
+                <SwitchRow title="Takes someone down when it dies" sub="Like the Avenger: picks a player to kill as soon as it is killed or voted out (once per Uses)"
+                  value={editing.onDeathKill} onChange={(v) => setEditing({ ...editing, onDeathKill: v })} />
                 <SwitchRow title="Wins if its target is voted out" sub="Like the Executioner: gets a random target at the start of the game"
                   value={editing.winOnTarget} onChange={(v) => setEditing({ ...editing, winOnTarget: v })} />
 
@@ -953,6 +1093,8 @@ function Roles({ roles, setRoles, onBack }) {
                     value={editing.actsWhenDead} onChange={(v) => setEditing({ ...editing, actsWhenDead: v })} />
                   <SwitchRow title="Picks a dead player" sub="Aimed at dead players (like the Retributionist)"
                     value={editing.targetDead} onChange={(v) => setEditing({ ...editing, targetDead: v })} />
+                  <SwitchRow title="One target per player" sub="If 2 players have this role, they pick 2 targets (like the Hunter)"
+                    value={editing.perHolder} onChange={(v) => setEditing({ ...editing, perHolder: v })} />
                   <Text style={s.label}>What the moderator asks at night</Text>
                   <TextInput style={[s.input, { height: 70, textAlignVertical: 'top' }]} multiline placeholder="e.g. Doctor, wake up. Who do you want to protect?" placeholderTextColor="#777" value={editing.nightPrompt} onChangeText={(t) => setEditing({ ...editing, nightPrompt: t })} />
                 </>)}
@@ -1034,6 +1176,9 @@ function AssignRoles({ roles, counts, setCounts, total, onBack, onReset, onStart
   const townies = roles.filter((r) => r.team === 'Townie').reduce((a, r) => a + (counts[r.id] || 0), 0);
   const ok = sumOk && wolves >= 1 && townies >= 1;
   const change = (id, d) => setCounts({ ...counts, [id]: Math.max(0, (counts[id] || 0) + d) });
+  const CARD_ORDER = ['villager', 'doctor', 'seer', 'avenger', 'jester', 'werewolf'];
+  const rank = (r) => { const i = CARD_ORDER.indexOf(r.id); return i < 0 ? CARD_ORDER.length : i; };
+  const cards = roles.map((r, i) => ({ r, i })).sort((x, y) => rank(x.r) - rank(y.r) || x.i - y.i).map((x) => x.r);
   return (
     <View style={{ flex: 1 }}>
       <Header title="Confirm Roles" onBack={onBack} right={<TouchableOpacity onPress={onReset}><Text style={s.link}>Auto</Text></TouchableOpacity>} />
@@ -1044,7 +1189,7 @@ function AssignRoles({ roles, counts, setCounts, total, onBack, onReset, onStart
       </View>
       <FlatList
         key={cols} numColumns={cols} columnWrapperStyle={{ gap }}
-        data={roles} keyExtractor={(r) => r.id} contentContainerStyle={{ padding: 16 }}
+        data={cards} keyExtractor={(r) => r.id} contentContainerStyle={{ padding: 16 }}
         renderItem={({ item }) => {
           const c = counts[item.id] || 0;
           return (
@@ -1081,6 +1226,7 @@ function RevealRoles({ game, onCancel, onDone }) {
   const a = game.assignments[i];
   const last = i === total - 1;
   const villain = a.role.team === 'Villain';
+  const neutral = a.role.team === 'Neutral';
   const targetA = a.target ? game.assignments.find((x) => x.player.id === a.target) : null;   // Executioner's target
 
   const confirmCancel = () =>
@@ -1117,8 +1263,8 @@ function RevealRoles({ game, onCancel, onDone }) {
           <View key={`role-${i}`} style={{ alignItems: 'center', width: '100%' }}>
             <FadeUp dy={8}><Text style={[s.sub, { marginBottom: 10 }]}>{a.player.name}, your role is</Text></FadeUp>
             <View style={{ width: 150, height: 150, alignItems: 'center', justifyContent: 'center' }}>
-              <Glow color={villain ? '#ff4d5e' : '#3ddc97'} size={200} />
-              <Burst emoji={villain ? '🔥' : '✨'} />
+              <Glow color={villain ? '#ff4d5e' : neutral ? '#ffcf70' : '#3ddc97'} size={200} />
+              <Burst emoji={villain ? '🔥' : neutral ? '🃏' : '✨'} />
               <FlipIn delay={100}><RoleAvatar role={a.role} size={150} /></FlipIn>
             </View>
             <FadeUp delay={450}><Text style={[s.title, { fontSize: 34, marginTop: 14 }]}>{a.role.name}</Text></FadeUp>
@@ -1215,23 +1361,24 @@ function CustomEditor({ visible, entries, onSave, onClose }) {
   );
 }
 
-function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext }) {
+function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext, title = 'Choose Categories', hideCustom = false, cats = null, header = null }) {
   const { cols, gap, cardW } = useGrid();
   const [editing, setEditing] = useState(false);
   const ready = custom.filter(isCompleteEntry).map((e) => ({ w: e.w.trim(), h: e.h.map((x) => x.trim()) }));
-  const all = [...IMPOSTOR_CATEGORIES, { ...CUSTOM_CAT, words: ready }];
+  const all = hideCustom ? [...(cats || IMPOSTOR_CATEGORIES)] : [...IMPOSTOR_CATEGORIES, { ...CUSTOM_CAT, words: ready }];
   const chosen = all.filter((c) => picked[c.id]);
   const total = chosen.reduce((a, c) => a + c.words.length, 0);
   const allOn = chosen.length === all.length;
   return (
     <View style={{ flex: 1 }}>
-      <Header title="Choose Categories" onBack={onBack}
+      <Header title={title} onBack={onBack}
         right={<TouchableOpacity onPress={() => { const m = {}; if (!allOn) all.forEach((c) => (m[c.id] = true)); setPicked(m); }}><Text style={s.link}>{allOn ? 'None' : 'All'}</Text></TouchableOpacity>} />
       <Text style={[s.sub, { textAlign: 'center', paddingHorizontal: 16 }]}>Pick one or more. The secret word is chosen randomly from them.</Text>
       <FlatList
         key={cols} numColumns={cols} columnWrapperStyle={{ gap }}
         data={all} keyExtractor={(c) => c.id} contentContainerStyle={{ padding: 16 }}
-        ListFooterComponent={
+        ListHeaderComponent={header}
+        ListFooterComponent={hideCustom ? null :
           <TouchableOpacity onPress={() => setEditing(true)} style={{ alignItems: 'center', paddingVertical: 6 }}>
             <Text style={s.link}>✏️ Add / edit my own words ({ready.length}{custom.length > ready.length ? `, ${custom.length - ready.length} incomplete` : ''})</Text>
           </TouchableOpacity>}
@@ -1255,12 +1402,12 @@ function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext
         <Text style={[s.sub, { textAlign: 'center', marginBottom: 8 }]}>{chosen.length} categor{chosen.length === 1 ? 'y' : 'ies'} · {total} words</Text>
         <Btn title="Next" onPress={onNext} disabled={total === 0} />
       </View>
-      <CustomEditor visible={editing} entries={custom} onSave={(l) => { onSaveCustom(l); setEditing(false); }} onClose={() => setEditing(false)} />
+      {!hideCustom && <CustomEditor visible={editing} entries={custom} onSave={(l) => { onSaveCustom(l); setEditing(false); }} onClose={() => setEditing(false)} />}
     </View>
   );
 }
 
-function ImpSetup({ n, count, setCount, hints, setHints, seeMates, setSeeMates, onBack, onStart }) {
+function ImpSetup({ n, count, setCount, hints, setHints, mins, setMins, seeCat, setSeeCat, seeMates, setSeeMates, onBack, onStart }) {
   const all = count === n;
   return (
     <View style={{ flex: 1 }}>
@@ -1280,6 +1427,8 @@ function ImpSetup({ n, count, setCount, hints, setHints, seeMates, setSeeMates, 
         </View>
         <StepRow label="Hints shown to each impostor (0 = none, 3 recommended)" value={hints} min={0} max={5} onChange={setHints} />
         <Text style={[s.sub, { marginBottom: 10 }]}>Hints are picked at random from the word's hint list, so they differ every round.</Text>
+        <SwitchRow title="Impostors see the category" sub="Off by default — the hints are usually enough" value={seeCat} onChange={setSeeCat} />
+        <StepRow label="Discussion timer (minutes)" value={mins} min={1} max={15} onChange={setMins} />
         <SwitchRow title="Impostors know each other" sub="Each impostor is shown the other impostors" value={seeMates} onChange={setSeeMates} />
       </ScrollView>
       <View style={s.footer}><Btn title="Confirm & Hand Out Cards" onPress={onStart} /></View>
@@ -1316,7 +1465,7 @@ function ImpReveal({ deal, onCancel, onDone }) {
         )}
         {stage === 'card' && (
           <View key={`card-${i}`} style={{ alignItems: 'center', width: '100%' }}>
-            <FadeUp dy={8}><Text style={[s.sub, { marginBottom: 10 }]}>{c.player.name}, you are…</Text></FadeUp>
+            <FadeUp dy={8}><Text style={[s.rowText, { marginBottom: 6, textAlign: 'center', fontWeight: '400' }]}>{c.player.name}, you are</Text></FadeUp>
             <View style={{ width: 170, height: 150, alignItems: 'center', justifyContent: 'center' }}>
               <Glow color={c.impostor ? '#ff4d5e' : '#3ddc97'} size={210} />
               <Burst emoji={c.impostor ? '🔥' : '✨'} />
@@ -1326,8 +1475,9 @@ function ImpReveal({ deal, onCancel, onDone }) {
               <>
                 <FadeUp delay={450}><Text style={[s.title, { fontSize: 38, marginTop: 14, color: '#ff6b7a' }]}>IMPOSTOR</Text></FadeUp>
                 <FadeUp delay={600}><Text style={[s.rowText, { fontWeight: '400', textAlign: 'center', marginTop: 16 }]}>You don't know the word. Blend in!</Text></FadeUp>
+                {deal.seeCat && <FadeUp delay={700}><Text style={[s.rowText, { textAlign: 'center', color: '#ffd66b', marginTop: 12 }]}>Category: {deal.category}</Text></FadeUp>}
                 {c.hints.length > 0 && (
-                  <FadeUp delay={700} style={{ width: '100%', marginTop: 14 }}>
+                  <FadeUp delay={750} style={{ width: '100%', marginTop: 14 }}>
                     <Text style={[s.sub, { textAlign: 'center', marginBottom: 6 }]}>Your hints about the word</Text>
                     {c.hints.map((h, k) => (
                       <View key={k} style={[s.row, { justifyContent: 'center', backgroundColor: '#2b2250', marginBottom: 8 }]}>
@@ -1336,15 +1486,17 @@ function ImpReveal({ deal, onCancel, onDone }) {
                     ))}
                   </FadeUp>
                 )}
-                {mates.length > 0 && <FadeUp delay={800}><Text style={[s.rowText, { textAlign: 'center', marginTop: 12 }]}>Other impostors: {mates.map((m) => m.player.name).join(', ')}</Text></FadeUp>}
+                {mates.length > 0 && <FadeUp delay={850}><Text style={[s.rowText, { textAlign: 'center', marginTop: 12 }]}>Other impostors: {mates.map((m) => m.player.name).join(', ')}</Text></FadeUp>}
               </>
             ) : (
               <>
-                <FadeUp delay={450}><Text style={[s.sub, { marginTop: 14, textAlign: 'center' }]}>The secret word is</Text></FadeUp>
-                <FadeUp delay={550}><Text style={[s.title, { fontSize: 40, marginTop: 6, textAlign: 'center', color: '#6ee7a8' }]}>{deal.word}</Text></FadeUp>
+                <FadeUp delay={450}><Text style={[s.title, { fontSize: 38, marginTop: 14, color: '#6ee7a8' }]}>Legitimate</Text></FadeUp>
+                <FadeUp delay={550}><Text style={[s.sub, { marginTop: 14, textAlign: 'center' }]}>The secret word is</Text></FadeUp>
+                <FadeUp delay={650}><Text style={[s.title, { fontSize: 40, marginTop: 6, textAlign: 'center', color: '#ffffff' }]}>{deal.word}</Text></FadeUp>
+                <FadeUp delay={800}><Text style={[s.rowText, { textAlign: 'center', color: '#ffd66b', marginTop: 12 }]}>Category: {deal.category}</Text></FadeUp>
               </>
             )}
-            <FadeUp delay={950} style={{ width: '100%', marginTop: 26 }}>
+            <FadeUp delay={1000} style={{ width: '100%', marginTop: 26 }}>
               <Btn title={last ? 'Hide my card' : 'Hide card & pass to next player'} onPress={next} style={s.wide} />
             </FadeUp>
           </View>
@@ -1368,15 +1520,30 @@ function ImpReveal({ deal, onCancel, onDone }) {
 
 function ImpPlay({ deal, onAgain, onSettings, onExit }) {
   const [shown, setShown] = useState(false);
-  useEffect(() => { setShown(false); }, [deal]);
+  const total = (deal.mins || 3) * 60;
+  const [left, setLeft] = useState(total);
+  const [running, setRunning] = useState(true);
+  useEffect(() => { setShown(false); setLeft((deal.mins || 3) * 60); setRunning(true); }, [deal]);
+  useEffect(() => {
+    if (!running || shown) return undefined;
+    const t = setInterval(() => setLeft((l) => { if (l <= 1) { setRunning(false); return 0; } return l - 1; }), 1000);
+    return () => clearInterval(t);
+  }, [running, shown]);
   return (
     <View style={{ flex: 1 }}>
       <Header title={shown ? 'Result' : 'Discussion'} onBack={() => Alert.alert('End round?', 'Return to the main menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'End', style: 'destructive', onPress: onExit }])} />
       <ScrollView contentContainerStyle={{ padding: 20, alignItems: 'center' }}>
         {!shown ? (
           <>
-            <Bob><View style={{ marginTop: 10 }}><ImpImg kind="genuine" size={120} /></View></Bob>
+            <Bob><View style={{ marginTop: 4 }}><ImpImg kind="genuine" size={100} /></View></Bob>
             <Text style={[s.title, { fontSize: 26, textAlign: 'center', marginTop: 10 }]}>{deal.first.name} starts!</Text>
+            <Text style={{ fontSize: 54, color: left === 0 ? '#ff6b7a' : '#fff', fontWeight: '800', fontVariant: ['tabular-nums'], marginTop: 8 }}>{mmss(left)}</Text>
+            <Text style={s.sub}>{left === 0 ? "Time's up — vote!" : running ? 'Discussion time' : 'Paused'}</Text>
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+              <Btn title={running ? 'Pause' : 'Resume'} kind="ghost" sfx="none" disabled={left === 0} onPress={() => setRunning(!running)} style={s.small} />
+              <Btn title="+1 min" kind="ghost" sfx="none" onPress={() => { setLeft(left + 60); if (left === 0) setRunning(true); }} style={s.small} />
+              <Btn title="Reset" kind="ghost" sfx="none" onPress={() => { setLeft(total); setRunning(false); }} style={s.small} />
+            </View>
             <Direction clockwise={deal.clockwise} />
             <Text style={[s.sub, { textAlign: 'center', marginTop: 14, lineHeight: 21 }]}>
               Take turns saying one clue about the word without saying it.{'\n'}Impostors try to blend in.{'\n'}When everyone is ready, vote for who you think the impostor is.
@@ -1393,7 +1560,7 @@ function ImpPlay({ deal, onAgain, onSettings, onExit }) {
                   <Avatar uri={c.player.photo} fallback={c.player.name[0]?.toUpperCase()} />
                   <Text style={[s.rowText, { flex: 1 }]}>{c.player.name}</Text>
                   <ImpImg kind={c.impostor ? 'impostor' : 'genuine'} size={36} />
-                  <Text style={[s.rowText, { color: c.impostor ? '#ff6b7a' : '#6ee7a8' }]}>{c.impostor ? 'Impostor' : 'Knew the word'}</Text>
+                  <Text style={[s.rowText, { color: c.impostor ? '#ff6b7a' : '#6ee7a8' }]}>{c.impostor ? 'Impostor' : 'Legitimate'}</Text>
                 </View>
               </FadeUp>
             ))}
@@ -1417,28 +1584,600 @@ function ImpPlay({ deal, onAgain, onSettings, onExit }) {
   );
 }
 
+/* ---------- REVERSE game: say a word, hear it backwards, imitate the backwards sound, the group guesses the word ---------- */
+// How it works: the phone records the speaker (expo-audio). The recording is handed to a tiny hidden web page (WebView) that
+// decodes it with the Web Audio API, trims the silence, reverses the samples and plays them. No internet and no upload is used.
+const LAB_HTML = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width"></head><body><script>
+var ctx = null, bufs = {}, revs = {}, cur = null;
+function post(o) { try { window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch (e) {} }
+function ensure() {
+  if (!ctx) { var C = window.AudioContext || window.webkitAudioContext; ctx = new C(); }
+  if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+  return ctx;
+}
+function b64ToBuf(b64) {
+  var bin = atob(b64), n = bin.length, u = new Uint8Array(n);
+  for (var i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
+  return u.buffer;
+}
+function decode(ab) {
+  return new Promise(function (res, rej) {
+    var p = ctx.decodeAudioData(ab, res, rej);
+    if (p && p.catch) p.catch(rej);
+  });
+}
+function trimRange(buf) {
+  var n = buf.length, ch = buf.numberOfChannels, peak = 0, c, i, d;
+  for (c = 0; c < ch; c++) { d = buf.getChannelData(c); for (i = 0; i < n; i++) { var a = Math.abs(d[i]); if (a > peak) peak = a; } }
+  var th = Math.max(0.01, peak * 0.06), s = 0, e = n - 1;
+  function loud(k) { for (var cc = 0; cc < ch; cc++) { if (Math.abs(buf.getChannelData(cc)[k]) > th) return true; } return false; }
+  while (s < n && !loud(s)) s++;
+  while (e > s && !loud(e)) e--;
+  var pad = Math.floor(buf.sampleRate * 0.04);
+  s = Math.max(0, s - pad); e = Math.min(n - 1, e + pad);
+  if (e <= s) { s = 0; e = n - 1; }
+  return { s: s, e: e + 1 };
+}
+function sliceBuf(buf, s, e) {
+  var out = ctx.createBuffer(buf.numberOfChannels, e - s, buf.sampleRate);
+  for (var c = 0; c < buf.numberOfChannels; c++) out.getChannelData(c).set(buf.getChannelData(c).subarray(s, e));
+  return out;
+}
+function reverseBuf(buf) {
+  var out = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+  for (var c = 0; c < buf.numberOfChannels; c++) {
+    var d = buf.getChannelData(c), o = out.getChannelData(c), n = d.length;
+    for (var i = 0; i < n; i++) o[i] = d[n - 1 - i];
+  }
+  return out;
+}
+function sniff(ab) {
+  var u = new Uint8Array(ab, 0, Math.min(16, ab.byteLength)), t = String.fromCharCode.apply(null, u);
+  if (t.indexOf('ftyp') === 4) return 'audio/mp4';
+  if (t.indexOf('#!AMR') === 0) return 'audio/amr';
+  if (t.indexOf('OggS') === 0) return 'audio/ogg';
+  if (t.indexOf('RIFF') === 0) return 'audio/wav';
+  if (u[0] === 0x1A && u[1] === 0x45 && u[2] === 0xDF) return 'audio/webm';
+  if (u[0] === 0xFF && (u[1] & 0xF0) === 0xF0) return 'audio/aac';
+  return 'audio/mp4';
+}
+// Fallback when decodeAudioData refuses the file: let the phone's own player decode it and capture the samples while it plays
+function captureViaElement(ab) {
+  return new Promise(function (res, rej) {
+    var url = URL.createObjectURL(new Blob([ab], { type: sniff(ab) }));
+    var el = new Audio(); el.src = url; el.preload = 'auto';
+    var chunks = [], done = false, proc, src, mute;
+    function finish(err) {
+      if (done) return; done = true;
+      try { proc.disconnect(); src.disconnect(); mute.disconnect(); } catch (e) {}
+      try { el.pause(); URL.revokeObjectURL(url); } catch (e) {}
+      if (err) return rej(err);
+      var n = 0, i; for (i = 0; i < chunks.length; i++) n += chunks[i][0].length;
+      if (n < ctx.sampleRate * 0.05) return rej(new Error('The recording is empty'));
+      var out = ctx.createBuffer(1, n, ctx.sampleRate), d = out.getChannelData(0), o = 0;
+      for (i = 0; i < chunks.length; i++) { d.set(chunks[i][0], o); o += chunks[i][0].length; }
+      res(out);
+    }
+    try {
+      src = ctx.createMediaElementSource(el);
+      proc = ctx.createScriptProcessor(4096, 1, 1);
+      mute = ctx.createGain(); mute.gain.value = 0;
+      proc.onaudioprocess = function (ev) { chunks.push([new Float32Array(ev.inputBuffer.getChannelData(0))]); };
+      src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+    } catch (e) { return rej(e); }
+    el.onended = function () { setTimeout(function () { finish(null); }, 150); };
+    el.onerror = function () { finish(new Error('This phone cannot play the recording')); };
+    setTimeout(function () { finish(chunks.length ? null : new Error('Timed out while reading the recording')); }, 20000);
+    var p = el.play(); if (p && p.catch) p.catch(function (e) { finish(e); });
+  });
+}
+window.LAB = {
+  load: function (id, b64) {
+    try { ensure(); } catch (e) { post({ type: 'error', id: id, message: 'Audio is not supported here' }); return; }
+    var ab = b64ToBuf(b64);
+    decode(ab.slice(0)).catch(function () { return captureViaElement(ab); }).then(function (b) {
+      var t = trimRange(b), tb = sliceBuf(b, t.s, t.e);
+      bufs[id] = tb; revs[id] = reverseBuf(tb);
+      post({ type: 'loaded', id: id, duration: tb.duration });
+    }).catch(function (e) { post({ type: 'error', id: id, message: String((e && e.message) || e || 'decode failed') }); });
+  },
+  play: function (id, rev) {
+    try { ensure(); } catch (e) {}
+    this.stop();
+    var b = rev ? revs[id] : bufs[id];
+    if (!b) { post({ type: 'error', id: id, message: 'Nothing to play yet' }); return; }
+    var s = ctx.createBufferSource();
+    s.buffer = b; s.connect(ctx.destination);
+    s.onended = function () { if (cur === s) { cur = null; post({ type: 'ended', id: id }); } };
+    cur = s; s.start(0);
+  },
+  stop: function () {
+    if (cur) { var s = cur; cur = null; try { s.onended = null; s.stop(); } catch (e) {} }
+  }
+};
+var rec = null;
+function store(id, b) {
+  var t = trimRange(b), tb = sliceBuf(b, t.s, t.e);
+  bufs[id] = tb; revs[id] = reverseBuf(tb);
+  post({ type: 'loaded', id: id, duration: tb.duration });
+}
+// Records straight from the microphone as raw samples, so there is no compressed file that has to be decoded afterwards.
+window.LAB.startRec = function (id) {
+  try { ensure(); } catch (e) { post({ type: 'recfail', id: id, message: 'Audio is not supported here' }); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { post({ type: 'recfail', id: id, message: 'No microphone access in this view' }); return; }
+  navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }).then(function (stream) {
+    var src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain(), chunks = [];
+    mute.gain.value = 0;
+    proc.onaudioprocess = function (ev) { chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0))); };
+    src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+    rec = { id: id, stream: stream, src: src, proc: proc, mute: mute, chunks: chunks };
+    post({ type: 'recstarted', id: id });
+  }).catch(function (e) { post({ type: 'recfail', id: id, message: String((e && (e.message || e.name)) || e) }); });
+};
+window.LAB.stopRec = function (id) {
+  var r = rec; rec = null;
+  if (!r) { post({ type: 'error', id: id, message: 'Nothing was recorded' }); return; }
+  try { r.proc.disconnect(); r.src.disconnect(); r.mute.disconnect(); } catch (e) {}
+  try { r.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+  var n = 0, i; for (i = 0; i < r.chunks.length; i++) n += r.chunks[i].length;
+  if (n < ctx.sampleRate * 0.1) { post({ type: 'error', id: id, message: 'The recording is empty — speak a little louder' }); return; }
+  var out = ctx.createBuffer(1, n, ctx.sampleRate), d = out.getChannelData(0), o = 0;
+  for (i = 0; i < r.chunks.length; i++) { d.set(r.chunks[i], o); o += r.chunks[i].length; }
+  store(id, out);
+};
+post({ type: 'ready' });
+</script></body></html>`;
+
+const readBase64 = (uri) => new Promise((resolve, reject) => {
+  fetch(uri).then((r) => r.blob()).then((blob) => {
+    const fr = new FileReader();
+    fr.onloadend = () => resolve(String(fr.result).split(',')[1]);
+    fr.onerror = reject;
+    fr.readAsDataURL(blob);
+  }).catch(reject);
+});
+
+// Hidden web page that does the reversing + playing. Methods: load(id, uri) -> Promise, play(id, reverse), stop()
+const AudioLab = React.forwardRef(function AudioLab({ onEnded }, ref) {
+  const wv = useRef(null);
+  const pending = useRef({});
+  const starting = useRef({});
+  const send = (js) => { if (wv.current) wv.current.injectJavaScript(`${js};true;`); };
+  React.useImperativeHandle(ref, () => ({
+    load: async (id, uri) => {
+      const b64 = await readBase64(uri);
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => { delete pending.current[id]; reject(new Error('Timed out while reading the audio')); }, 20000);
+        pending.current[id] = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+        send(`window.LAB.load(${JSON.stringify(id)}, ${JSON.stringify(b64)})`);
+      });
+    },
+    startRec: (id) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => { delete starting.current[id]; reject(new Error('Microphone did not start')); }, 8000);
+      starting.current[id] = { resolve: () => { clearTimeout(t); resolve(); }, reject: (e) => { clearTimeout(t); reject(e); } };
+      send(`window.LAB.startRec(${JSON.stringify(id)})`);
+    }),
+    stopRec: (id) => new Promise((resolve, reject) => {
+      const t = setTimeout(() => { delete pending.current[id]; reject(new Error('Timed out while processing the recording')); }, 20000);
+      pending.current[id] = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+      send(`window.LAB.stopRec(${JSON.stringify(id)})`);
+    }),
+    play: (id, reverse) => send(`window.LAB.play(${JSON.stringify(id)}, ${reverse ? 'true' : 'false'})`),
+    stop: () => send('window.LAB.stop()'),
+  }));
+  const onMessage = (e) => {
+    let m = null;
+    try { m = JSON.parse(e.nativeEvent.data); } catch (err) { return; }
+    if (m.type === 'recstarted' && starting.current[m.id]) { starting.current[m.id].resolve(); delete starting.current[m.id]; }
+    else if (m.type === 'recfail' && starting.current[m.id]) { starting.current[m.id].reject(new Error(m.message)); delete starting.current[m.id]; }
+    else if (m.type === 'loaded' && pending.current[m.id]) { pending.current[m.id].resolve(m); delete pending.current[m.id]; }
+    else if (m.type === 'error') {
+      if (pending.current[m.id]) { pending.current[m.id].reject(new Error(m.message)); delete pending.current[m.id]; }
+      else Alert.alert('Audio problem', m.message);
+    } else if (m.type === 'ended' && onEnded) onEnded();
+  };
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', width: 2, height: 2, opacity: 0.01, overflow: 'hidden' }}>
+      <WebView ref={wv} originWhitelist={['*']} source={{ html: LAB_HTML, baseUrl: 'https://localhost' }} mediaCapturePermissionGrantType="grant" javaScriptEnabled domStorageEnabled
+        mediaPlaybackRequiresUserAction={false} allowsInlineMediaPlayback onMessage={onMessage} style={{ width: 2, height: 2 }} />
+    </View>
+  );
+});
+
+function ReverseGame({ word, category, onNewWord, onCategory, onExit }) {
+  const lab = useRef(null);
+  const recorder = ExpoAudio.useAudioRecorder(ExpoAudio.RecordingPresets.HIGH_QUALITY);
+  const [stage, setStage] = useState('say');          // say -> listen -> imitate -> guess -> reveal
+  const [recording, setRecording] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [have, setHave] = useState({ orig: false, imit: false });
+  const [playing, setPlaying] = useState(false);
+  const [showWord, setShowWord] = useState(false);
+  const recRef = useRef(false);
+  const recWhich = useRef('orig');
+  const recMode = useRef('web');
+  const stopTimer = useRef(null);
+
+  useEffect(() => { setStage('say'); setHave({ orig: false, imit: false }); setShowWord(false); setRecording(false); recRef.current = false; setPlaying(false); }, [word]);
+  useEffect(() => { if (lab.current) lab.current.stop(); setPlaying(false); }, [stage]);
+  useEffect(() => () => {
+    clearTimeout(stopTimer.current);
+    try { if (lab.current) lab.current.stop(); } catch (e) {}
+    try { ExpoAudio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }); } catch (e) {}
+  }, []);
+
+  const stopRec = async () => {
+    clearTimeout(stopTimer.current);
+    if (!recRef.current) return;
+    recRef.current = false;
+    setRecording(false);
+    setBusy(true);
+    const which = recWhich.current;
+    try {
+      if (recMode.current === 'web') await lab.current.stopRec(which);
+      else {
+        await recorder.stop();
+        const uri = recorder.uri;
+        await ExpoAudio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
+        if (!uri) throw new Error('Nothing was recorded');
+        await lab.current.load(which, uri);
+      }
+      setHave((h) => ({ ...h, [which]: true }));
+    } catch (e) {
+      Alert.alert('Could not use that recording', `${(e && e.message) || e}\n\nTry again and speak a little louder.`);
+    }
+    setBusy(false);
+  };
+  const startRec = async (which) => {
+    if (recRef.current || busy) return;
+    try {
+      const perm = await ExpoAudio.AudioModule.requestRecordingPermissionsAsync();
+      if (!perm.granted) { Alert.alert('Microphone needed', 'Allow microphone access for this app in your phone settings to record your voice.'); return; }
+      if (lab.current) lab.current.stop();
+      setPlaying(false);
+      recWhich.current = which;
+      recMode.current = 'web';
+      try { await lab.current.startRec(which); }          // preferred: raw samples recorded inside the hidden page
+      catch (e) {
+        recMode.current = 'native';                       // fallback: phone recorder + decoding
+        await ExpoAudio.setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+        await recorder.prepareToRecordAsync();
+        recorder.record();
+      }
+      recRef.current = true;
+      setRecording(true);
+      stopTimer.current = setTimeout(stopRec, 7000);   // words are short: stop automatically after 7 seconds
+    } catch (e) {
+      Alert.alert('Could not start recording', String((e && e.message) || e));
+    }
+  };
+  const play = (id, reverse) => { setPlaying(true); lab.current.play(id, reverse); };
+  const stopPlay = () => { lab.current.stop(); setPlaying(false); };
+  const toggleRec = (which) => (recording ? stopRec() : startRec(which));
+
+  const recButton = (which, doneKey) => (
+    <View style={{ alignItems: 'center', marginVertical: 16 }}>
+      <TouchableOpacity activeOpacity={0.8} disabled={busy} onPress={() => toggleRec(which)}
+        style={{ width: 120, height: 120, borderRadius: 60, alignItems: 'center', justifyContent: 'center', backgroundColor: recording ? '#d63a4a' : '#3a3f78', borderWidth: 4, borderColor: recording ? '#ff9aa5' : '#6f78ff', opacity: busy ? 0.5 : 1 }}>
+        <Text style={{ fontSize: 46 }}>{recording ? '⏹' : '🎙'}</Text>
+      </TouchableOpacity>
+      <Text style={[s.rowText, { marginTop: 10, textAlign: 'center' }]}>
+        {busy ? 'Processing…' : recording ? 'Recording… tap to stop' : have[doneKey] ? '✓ Recorded — tap to record again' : 'Tap to record'}
+      </Text>
+    </View>
+  );
+  const playButton = (id, reverse, label) => (
+    <Btn title={playing ? '⏹ Stop' : label} sfx="none" onPress={() => (playing ? stopPlay() : play(id, reverse))} style={{ marginBottom: 10 }} />
+  );
+  const confirmExit = () => Alert.alert('Leave the game?', 'Return to the main menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'Leave', style: 'destructive', onPress: onExit }]);
+  const titles = { say: 'Step 1 · Say the word', listen: 'Step 2 · Listen backwards', imitate: 'Step 3 · Copy the backwards sound', guess: 'Step 4 · Guess the word!', reveal: 'The word was…' };
+
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Reverse Game" onBack={confirmExit} />
+      <ScrollView contentContainerStyle={{ padding: 20, alignItems: 'center' }} keyboardShouldPersistTaps="handled">
+        <Text style={s.sub}>Category: {category}</Text>
+        <Text style={[s.title, { fontSize: 24, textAlign: 'center', marginVertical: 8 }]}>{titles[stage]}</Text>
+
+        {stage === 'say' && (
+          <>
+            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21 }]}>Only the speaker should look at the screen. Say the word clearly, then stop recording.</Text>
+            <TouchableOpacity activeOpacity={0.85} onPress={() => setShowWord(!showWord)} style={[s.row, { justifyContent: 'center', marginTop: 16, alignSelf: 'stretch' }]}>
+              <Text style={[s.title, { fontSize: showWord ? 34 : 18, textAlign: 'center', color: showWord ? '#6ee7a8' : '#a9acc9' }]}>{showWord ? word : 'Tap to show the word'}</Text>
+            </TouchableOpacity>
+            {recButton('orig', 'orig')}
+          </>
+        )}
+        {stage === 'listen' && (
+          <>
+            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Listen as many times as you like. Next you will copy these strange sounds exactly — don't say the word, copy the noise!</Text>
+            {playButton('orig', true, '▶ Play it backwards')}
+          </>
+        )}
+        {stage === 'imitate' && (
+          <>
+            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Say what you just heard, as close as you can. Your recording will be flipped back around for the group.</Text>
+            {playButton('orig', true, '▶ Hear the backwards sound again')}
+            {recButton('imit', 'imit')}
+          </>
+        )}
+        {stage === 'guess' && (
+          <>
+            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Everyone listen carefully! Your copy is played backwards again — can you hear the original word?</Text>
+            {playButton('imit', true, '▶ Play it for the group')}
+          </>
+        )}
+        {stage === 'reveal' && (
+          <>
+            <Text style={[s.title, { fontSize: 44, color: '#6ee7a8', textAlign: 'center', marginVertical: 10 }]}>{word}</Text>
+            <View style={{ alignSelf: 'stretch', marginTop: 8 }}>
+              {playButton('imit', true, '▶ The copy, backwards')}
+              <Btn title="▶ Original recording" kind="ghost" sfx="none" onPress={() => play('orig', false)} style={{ marginBottom: 10 }} />
+              <Btn title="▶ Original, backwards" kind="ghost" sfx="none" onPress={() => play('orig', true)} />
+            </View>
+          </>
+        )}
+      </ScrollView>
+
+      <View style={s.footer}>
+        {stage === 'say' && <Btn title="Hear it backwards ›" disabled={!have.orig || recording || busy} onPress={() => setStage('listen')} />}
+        {stage === 'listen' && (
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <Btn title="‹ Re-record" kind="ghost" sfx="deny" onPress={() => setStage('say')} style={{ flex: 1 }} />
+            <Btn title="Record my copy ›" onPress={() => setStage('imitate')} style={{ flex: 2 }} />
+          </View>
+        )}
+        {stage === 'imitate' && <Btn title="Let the group guess ›" disabled={!have.imit || recording || busy} onPress={() => setStage('guess')} />}
+        {stage === 'guess' && (
+          <View style={{ flexDirection: 'row', gap: 10 }}>
+            <Btn title="‹ Try again" kind="ghost" sfx="deny" onPress={() => { setHave((h) => ({ ...h, imit: false })); setStage('imitate'); }} style={{ flex: 1 }} />
+            <Btn title="Reveal the word" onPress={() => setStage('reveal')} style={{ flex: 2 }} />
+          </View>
+        )}
+        {stage === 'reveal' && (
+          <>
+            <Btn title="New word" onPress={onNewWord} style={{ marginBottom: 10 }} />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Btn title="Change category" kind="ghost" sfx="deny" onPress={onCategory} style={{ flex: 1 }} />
+              <Btn title="Main menu" kind="ghost" sfx="deny" onPress={onExit} style={{ flex: 1 }} />
+            </View>
+          </>
+        )}
+      </View>
+      <AudioLab ref={lab} onEnded={() => setPlaying(false)} />
+    </View>
+  );
+}
+
+/* ---------- GUIDE: how to play each game ---------- */
+// page fields: icon (emoji), title, body, bullets[], say (what the narrator says out loud), tip, roles (shows the live role cheat sheet)
+const GUIDES = {
+  werewolf: {
+    title: 'Werewolf Game', tagline: 'Find the werewolves before they find you.', meta: '4+ players · 20–40 min · 1 narrator holds the phone', color: '#e0952b',
+    pages: [
+      { icon: '🐺', title: 'The big idea', body: 'Two secret teams share one village. The Townies must find and vote out every villain. The Villains (werewolves, vampires…) quietly eliminate the town at night. A few Neutral roles (Jester, Executioner) play for themselves.',
+        bullets: ['Townies win when no villain is left', 'Villains win when they equal or outnumber everyone else (Townies + Neutrals)', 'Neutral roles (Jester, Executioner) are neither Townie nor Villain — they win only by reaching their own goal, alongside whichever team wins'],
+        tip: 'Works best with 6 or more players. One person holds the phone and acts as the narrator.' },
+      { icon: '👥', title: 'Gather your players', body: 'Add everyone once and they are saved for next time.',
+        bullets: ['Open Players Library and add each player (name + photo)', 'Tap Werewolf Game and tick who is playing (minimum 4)', 'Press Next'],
+        tip: 'Pictures make the pass-the-phone moments much more fun.' },
+      { icon: '🎭', title: 'Choose the roles', body: 'Decide which roles are in the village.',
+        bullets: ['The total number of roles must equal the number of players', 'You need at least 1 Townie and 1 Villain', 'Start from the suggested counts, then tweak with + and −', 'Want house rules? Create or edit roles in Available Roles'],
+        tip: 'A good start: 1 werewolf for every 3–4 players, plus a Seer and a Doctor.' },
+      { icon: '🤫', title: 'Secret role reveal', body: 'The phone goes around the circle, one player at a time.',
+        bullets: ['The screen names the player who should take the phone', 'They tap Show my card, read their role, then hide it', 'Executioners also see their secret target'],
+        say: 'Look only at your own card. No peeking, no reactions!' },
+      { icon: '🌙', title: 'Night falls', body: 'The app tells you which role to wake up and what to ask.',
+        bullets: ['Read the prompt, then tap the chosen player (or No one / skip)', 'Seer: the app shows the answer — show it silently', 'Dead or unavailable roles are still called, so nobody can tell who is gone (marked with 👻, nothing happens)', 'After the last role you get a private night summary'],
+        say: 'Everybody, close your eyes. Werewolves, wake up…',
+        tip: 'Retributionist in play? Remind dead players to keep sleeping.' },
+      { icon: '☀️', title: 'Day breaks', body: 'Tap Turn to Day and announce what happened.',
+        bullets: ['The discussion timer starts (Pause, +1 min, Reset)', 'A player silenced by the Police cannot talk today', 'If the Avenger died, he takes someone down before anything else'],
+        say: 'Everybody, wake up! Last night…' },
+      { icon: '⚖️', title: 'The vote', body: 'Voting takes two taps, so nobody is eliminated by accident.',
+        bullets: ['Tap a player to select them', 'Press Vote out to confirm (Cancel to change your mind)', 'Select a dead player and press Bring back to fix a mistake', 'Long-press a player to read their role (narrator only)'],
+        tip: 'Roles stay hidden unless you tap Show roles. If the Jester is voted out, the game goes on!' },
+      { icon: '🏆', title: 'Winning', body: 'When a team wins, a victory screen appears.',
+        bullets: ['Townies or Villains win by the rules on page 1', 'A voted-out Jester or an Executioner whose target was voted out wins alongside them', 'Tap Save ratings & play again — points only ever go up'] },
+      { icon: '📖', title: 'Role cheat sheet', body: 'Every role in your game, straight from Available Roles.', roles: true },
+      { icon: '💡', title: 'Narrator tips', body: 'Small things that make the game feel great.',
+        bullets: ['Speak slowly in a calm voice and dim the lights', 'Angle the phone away from the players', 'Keep nights short — nobody likes closing their eyes for ages', 'Use the ghost steps every night so the dead stay secret', 'Invent your own roles for inside jokes'] },
+    ],
+  },
+  impostor: {
+    title: 'Impostor Game', tagline: 'Everyone knows the word… except the impostors.', meta: '3+ players · 5–10 min per round', color: '#b3303f',
+    pages: [
+      { icon: '🕵️', img: 'impostor', title: 'The big idea', body: 'Everyone gets the same secret word — except the impostors, who only get hints. Give clues without saying the word and unmask the fakes.',
+        bullets: ['Legitimate players know the word', 'Impostors do not, but they get a few hints', 'Legitimate players want to find the impostors, impostors want to blend in'] },
+      { icon: '⚙️', title: 'Set up a round', body: 'Four quick screens.',
+        bullets: ['Tick the players (minimum 3)', 'Pick one or more categories — or add your own words with 3 hints each', 'Choose how many impostors (even everyone!)', 'Set hints per impostor (3 by default, random every round), the timer, and whether impostors see the category or know each other'],
+        tip: 'The same word is never repeated in one session.' },
+      { icon: '🎴', img: 'genuine', title: 'Hand out the cards', body: 'Pass the phone around the circle.',
+        bullets: ['Legitimate players see the secret word and its category', 'Impostors see IMPOSTOR and a few random hints', 'Hide your card before passing the phone on'],
+        say: 'Look at your own card only — and keep a poker face.' },
+      { icon: '🗣️', title: 'Give your clues', body: 'The app picks who starts and the direction: clockwise or counterclockwise.',
+        bullets: ['Each player gives ONE clue about the word', 'Never say the word itself', 'Not too obvious (the impostor learns it), not too vague (you look suspicious)', 'The timer counts down — use Pause or +1 min if needed'],
+        say: 'My clue is… “furry”.' },
+      { icon: '🗳️', title: 'Vote and reveal', body: 'When the time is up, decide together.',
+        bullets: ['Everyone points at the player they suspect at the same time', 'Tap Reveal the impostors to see the word and who was who', 'Tap Play again for a new word — same players, new secret'],
+        tip: 'House rule: an unmasked impostor who guesses the word steals the win.' },
+      { icon: '💡', title: 'Pro tips', body: 'Play it like a detective.',
+        bullets: ['Impostor? Echo earlier clues and use your hints', 'Legitimate? Be specific enough to prove you know it', 'Watch who hesitates or copies the previous clue', 'Make everyone an impostor for pure chaos'] },
+    ],
+  },
+  reverse: {
+    title: 'Reverse Game', tagline: 'Speak backwards. Guess the word.', meta: '2+ players · needs the microphone', color: '#2f8f83',
+    pages: [
+      { icon: '🔁', title: 'The big idea', body: 'One player says a secret word. The phone plays it backwards. The player copies the strange sounds, and the phone flips the copy around — can the group guess the original word?',
+        bullets: ['One speaker, everyone else guesses', 'Works with 2 players or a whole room'],
+        tip: 'The first time, allow microphone access when your phone asks.' },
+      { icon: '🏷️', title: 'Pick a category', body: 'Tap Reverse Game, pick a difficulty (Easy 1–2 syllables, Medium 3–4, Hard 5–8, or Mixed) and choose one or more categories — film directors, athletes, singers, actors, movies, food and more. A random word is chosen for you.' },
+      { icon: '🎙️', title: 'Step 1 · Say the word', body: 'Only the speaker looks at the screen.',
+        bullets: ['Tap to show the word', 'Tap the microphone, say the word clearly, tap again to stop (it stops by itself after 7 seconds)', 'Not happy? Tap the microphone and record again'],
+        tip: 'Everyone else: look away and cover your ears!' },
+      { icon: '⏪', title: 'Step 2 · Listen backwards', body: 'The phone plays your recording in reverse.',
+        bullets: ['Play it as many times as you like', 'Don’t think about letters — memorise the sounds, the rhythm and the melody'] },
+      { icon: '🦜', title: 'Step 3 · Copy it', body: 'Record yourself imitating the backwards sound as closely as you can.',
+        bullets: ['You can replay the backwards sound before recording', 'Sound silly on purpose — it works better!'] },
+      { icon: '🎧', title: 'Step 4 · Guess!', body: 'Your copy is played backwards again, which should sound like the real word.',
+        bullets: ['The group listens (play it again as often as needed)', 'Shout out your guesses', 'Tap Reveal the word, then compare the original and the backwards versions'] },
+      { icon: '💡', title: 'Tips & house rules', body: 'Get the best results.',
+        bullets: ['Play in a quiet room and hold the phone close to your mouth', 'Turn the volume up for the group', 'Scoring idea: 3 points if guessed after the first play, 2 after the second, 1 after that', 'Take turns being the speaker'] },
+    ],
+  },
+};
+
+function Guide({ roles, onBack }) {
+  const { width } = useWindowDimensions();
+  const [gameKey, setGameKey] = useState(null);
+  const [idx, setIdx] = useState(0);
+  const list = useRef(null);
+  const g = gameKey ? GUIDES[gameKey] : null;
+  const werewolf = (roles || []).find((r) => r.id === 'werewolf') || DEFAULT_ROLES.find((r) => r.id === 'werewolf');
+
+  const goTo = (i) => { setIdx(i); if (list.current) list.current.scrollToIndex({ index: i, animated: true }); };
+  const open = (k) => { setIdx(0); setGameKey(k); };
+
+  if (!g) {
+    return (
+      <View style={{ flex: 1 }}>
+        <Header title="Guide" onBack={onBack} />
+        <ScrollView contentContainerStyle={{ padding: 16 }}>
+          <Text style={[s.sub, { textAlign: 'center', marginBottom: 14 }]}>Which game do you want to learn?</Text>
+          {Object.keys(GUIDES).map((k, n) => {
+            const x = GUIDES[k];
+            return (
+              <FadeUp key={k} delay={n * 120} dy={24}>
+                <TouchableOpacity activeOpacity={0.85} onPress={() => open(k)} style={[s.row, { padding: 14, borderColor: x.color, borderWidth: 2 }]}>
+                  <View style={{ width: 68, height: 68, alignItems: 'center', justifyContent: 'center' }}>
+                    {k === 'werewolf' && <RoleAvatar role={werewolf} size={64} />}
+                    {k === 'impostor' && <ImpImg kind="impostor" size={64} />}
+                    {k === 'reverse' && <View style={{ width: 64, height: 64, borderRadius: 14, backgroundColor: x.color, alignItems: 'center', justifyContent: 'center' }}><Text style={{ fontSize: 34 }}>🔁</Text></View>}
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[s.title, { fontSize: 20 }]}>{x.title}</Text>
+                    <Text style={s.sub}>{x.tagline}</Text>
+                    <Text style={[s.sub, { color: x.color, marginTop: 2 }]}>{x.meta}</Text>
+                  </View>
+                  <Text style={{ color: '#fff', fontSize: 26 }}>›</Text>
+                </TouchableOpacity>
+              </FadeUp>
+            );
+          })}
+        </ScrollView>
+      </View>
+    );
+  }
+
+  const total = g.pages.length;
+  const renderPage = ({ item, index }) => (
+    <View style={{ width }}>
+      <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 30, alignItems: 'center' }}>
+        <View style={{ width: 96, height: 96, alignItems: 'center', justifyContent: 'center', marginBottom: 6 }}>
+          <Bob>
+            {item.img ? <ImpImg kind={item.img} size={90} />
+              : <View style={{ width: 90, height: 90, borderRadius: 45, backgroundColor: g.color, alignItems: 'center', justifyContent: 'center' }}><Text style={{ fontSize: 44 }}>{item.icon}</Text></View>}
+          </Bob>
+        </View>
+        <Text style={[s.sub, { color: g.color, fontWeight: '800', letterSpacing: 1 }]}>{index + 1} / {total}</Text>
+        <Text style={[s.title, { fontSize: 26, textAlign: 'center', marginVertical: 6 }]}>{item.title}</Text>
+        {!!item.body && <Text style={[s.rowText, { fontWeight: '400', textAlign: 'center', lineHeight: 22, marginBottom: 12 }]}>{item.body}</Text>}
+        {!!item.say && (
+          <View style={{ alignSelf: 'stretch', backgroundColor: '#2b2250', borderRadius: 16, padding: 14, marginBottom: 12, borderLeftWidth: 4, borderLeftColor: g.color }}>
+            <Text style={[s.sub, { marginBottom: 2 }]}>🎙️ Narrator says</Text>
+            <Text style={[s.rowText, { fontStyle: 'italic', fontWeight: '400' }]}>“{item.say}”</Text>
+          </View>
+        )}
+        {(item.bullets || []).map((b, i) => (
+          <View key={i} style={{ flexDirection: 'row', alignSelf: 'stretch', alignItems: 'flex-start', gap: 10, backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 14, padding: 12, marginBottom: 8 }}>
+            <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: g.color, alignItems: 'center', justifyContent: 'center' }}>
+              <Text style={{ color: '#fff', fontWeight: '800' }}>{i + 1}</Text>
+            </View>
+            <Text style={[s.rowText, { flex: 1, fontWeight: '400', lineHeight: 21 }]}>{b}</Text>
+          </View>
+        ))}
+        {!!item.roles && ['Townie', 'Villain', 'Neutral'].map((team) => (
+          <View key={team} style={{ alignSelf: 'stretch' }}>
+            <Text style={[s.label, { marginTop: 8 }]}>{team === 'Townie' ? 'Townies' : team === 'Villain' ? 'Villains' : 'Neutrals'}</Text>
+            {(roles || []).filter((r) => r.team === team).map((r) => (
+              <View key={r.id} style={[s.row, { alignItems: 'flex-start' }]}>
+                <RoleAvatar role={r} size={44} />
+                <View style={{ flex: 1 }}>
+                  <Text style={s.rowText}>{r.name}</Text>
+                  <Text style={[s.sub, { lineHeight: 18 }]}>{r.desc || 'No description.'}</Text>
+                </View>
+              </View>
+            ))}
+          </View>
+        ))}
+        {!!item.tip && (
+          <View style={{ alignSelf: 'stretch', backgroundColor: '#3a3320', borderRadius: 14, padding: 12, marginTop: 4, borderWidth: 1, borderColor: '#ffcf70' }}>
+            <Text style={[s.rowText, { fontWeight: '400', color: '#ffe9a8' }]}>💡 {item.tip}</Text>
+          </View>
+        )}
+      </ScrollView>
+    </View>
+  );
+
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title={g.title} onBack={() => setGameKey(null)} />
+      <FlatList
+        ref={list} horizontal pagingEnabled showsHorizontalScrollIndicator={false}
+        data={g.pages} keyExtractor={(p, i) => `${gameKey}-${i}`} renderItem={renderPage}
+        getItemLayout={(d, i) => ({ length: width, offset: width * i, index: i })}
+        onMomentumScrollEnd={(e) => setIdx(Math.round(e.nativeEvent.contentOffset.x / width))}
+      />
+      <View style={s.footer}>
+        <View style={{ flexDirection: 'row', justifyContent: 'center', gap: 6, marginBottom: 10 }}>
+          {g.pages.map((p, i) => (
+            <TouchableOpacity key={i} onPress={() => goTo(i)} hitSlop={{ top: 8, bottom: 8, left: 3, right: 3 }}>
+              <View style={{ width: i === idx ? 22 : 8, height: 8, borderRadius: 4, backgroundColor: i === idx ? g.color : 'rgba(255,255,255,0.3)' }} />
+            </TouchableOpacity>
+          ))}
+        </View>
+        <View style={{ flexDirection: 'row', gap: 10 }}>
+          <Btn title="‹ Back" kind="ghost" sfx="deny" disabled={idx === 0} onPress={() => goTo(Math.max(0, idx - 1))} style={{ flex: 1 }} />
+          {idx < total - 1
+            ? <Btn title="Next ›" onPress={() => goTo(idx + 1)} style={{ flex: 2, backgroundColor: g.color }} />
+            : <Btn title="Done" onPress={() => setGameKey(null)} style={{ flex: 2, backgroundColor: g.color }} />}
+        </View>
+      </View>
+    </View>
+  );
+}
+
 /* ---------- game (moderator) ---------- */
-function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
+function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onRematch, onAward }) {
   useKeepAwake();
+  const sn = snap || {};   // saved state when the app was restored after the phone slept / the app was closed
   const villagerRole = (roles || []).find((r) => r.id === 'villager') || DEFAULT_ROLES[0];
-  const [phase, setPhase] = useState('night');
-  const [day, setDay] = useState(1);
-  const [steps, setSteps] = useState(() => buildNightSteps(game.assignments, 1));
-  const [stepIdx, setStepIdx] = useState(0);
-  const [actions, setActions] = useState({});      // roleId -> [playerId] | ['none'] | ['self']
+  const [phase, setPhase] = useState(sn.phase || 'night');
+  const [day, setDay] = useState(sn.day || 1);
+  const [steps, setSteps] = useState(() => sn.steps || buildNightSteps(game.assignments, 1));
+  const [stepIdx, setStepIdx] = useState(sn.stepIdx || 0);
+  const [actions, setActions] = useState(sn.actions || {});      // roleId -> [playerId] | ['none'] | ['self']
   const [showHolders, setShowHolders] = useState(false);
-  const [lastNight, setLastNight] = useState('');
-  const [voteMsg, setVoteMsg] = useState('');
-  const [sel, setSel] = useState(null);            // player selected in the day, waiting for the moderator to confirm the vote
-  const [discussMins, setDiscussMins] = useState(5);
-  const [left, setLeft] = useState(0);
+  const [lastNight, setLastNight] = useState(sn.lastNight || '');
+  const [voteMsg, setVoteMsg] = useState(sn.voteMsg || '');
+  const [sel, setSel] = useState(sn.sel || null);            // player selected in the day, waiting for the moderator to confirm the vote
+  const [discussMins, setDiscussMins] = useState(sn.discussMins || 5);
+  const [left, setLeft] = useState(sn.left || 0);
   const [running, setRunning] = useState(false);
-  const [reveal, setReveal] = useState(false);     // roles hidden by default
+  const [reveal, setReveal] = useState(!!sn.reveal);     // roles hidden by default
   const [info, setInfo] = useState(null);
-  const [dismissed, setDismissed] = useState(null);
-  const [silenced, setSilenced] = useState(null);   // player silenced by the police for the day
+  const [dismissed, setDismissed] = useState(sn.dismissed || null);
+  const [silenced, setSilenced] = useState(sn.silenced || null);   // player silenced by the police for the day
+  const [revenge, setRevenge] = useState(sn.revenge || []);       // Avengers (player ids) who must pick someone to take down
+  const [revSel, setRevSel] = useState(null);
   const { cols, gap, cardW } = useGrid();
   const night = phase === 'night';
+
+  // keep the latest state available for saving (phone sleep / app restart) without re-saving every timer tick
+  const latest = { phase, day, steps, stepIdx, actions, lastNight, voteMsg, sel, discussMins, left, reveal, dismissed, silenced, revenge };
+  useEffect(() => { registerSnap(() => latest); });
+  useEffect(() => () => registerSnap(null), []);
+  useEffect(() => { onPersist(); }, [phase, day, steps, stepIdx, actions, lastNight, voteMsg, sel, discussMins, reveal, dismissed, silenced, revenge, game]);
 
   useEffect(() => {
     if (!running) return;
@@ -1474,6 +2213,8 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
     [night, stepIdx, steps, actions, game.assignments, villagerRole],
   );
 
+  const needsRevenge = (a) => !!a && a.role.onDeathKill && (a.used || 0) < (a.role.uses || 1);
+
   const toDay = () => {
     const r = res;
     setGame({ assignments: r.assignments });
@@ -1484,7 +2225,11 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
     setLastNight(msg);
     setVoteMsg('');
     setSel(null);
-    const pol = actions.police;
+    // an Avenger who died tonight picks someone to take down before anything else happens
+    setRevenge(r.deaths.map((id) => r.assignments.find((a) => a.player.id === id)).filter(needsRevenge).map((a) => a.player.id));
+    setRevSel(null);
+    const pStep = steps.find((st) => st.role.id === 'police' && !st.ghost);
+    const pol = pStep ? actions.police : null;
     const pid = pol && pol[0] && pol[0] !== 'none' ? pol[0] : null;
     setSilenced(pid && r.assignments.some((a) => a.player.id === pid && a.alive) ? pid : null);
     setPhase('day');
@@ -1522,6 +2267,7 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
     });
     setVoteMsg(msg);
     setSel(null);
+    if (needsRevenge(selA)) { setRevenge([pid]); setRevSel(null); }   // voted-out Avenger takes someone down first
   };
   const bringBack = () => {
     if (!selA) return;
@@ -1537,10 +2283,36 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
     setSel(null);
   };
 
+  // Avenger's revenge: the dead Avenger picks one player to kill, right away
+  const doRevenge = () => {
+    const av = find(revenge[0]);
+    const A = game.assignments.map((a) => ({ ...a }));
+    const byId = (id) => A.find((a) => a.player.id === id);
+    const queue = revenge.slice(1);
+    const me = byId(av.player.id);
+    me.used = (me.used || 0) + 1;
+    const t = revSel ? byId(revSel) : null;
+    let msg = '';
+    if (t && t.alive) {
+      t.alive = false; t.votedOut = false;
+      msg = `🗡️ ${me.player.name} (${me.role.name}) took down ${t.player.name}.`;
+      Sound.play('killed');
+      A.forEach((a) => { if (a.alive && a.role.winOnTarget && !a.won && a.target === t.player.id) { a.role = villagerRole; msg += ` ⚔️ ${a.player.name} is now a Villager.`; } });
+      if (needsRevenge(t)) queue.push(t.player.id);   // an Avenger killed by an Avenger gets a turn too
+    }
+    setGame({ assignments: A });
+    setVoteMsg((v) => (v ? `${v} ${msg}` : msg));
+    setRevenge(queue);
+    setRevSel(null);
+  };
+
   // Win check: Townies / Villains decide the game. Jester (voted out) and Executioner (target voted out) share the win.
   const villains = aliveList.filter((a) => a.role.team === 'Villain').length;
-  const towns = aliveList.length - villains;
-  const baseKind = aliveList.length === 0 ? 'none' : villains === 0 ? 'townie' : villains >= towns ? 'villain' : null;
+  const neutralsAlive = aliveList.filter((a) => a.role.team === 'Neutral').length;
+  const towns = aliveList.length - villains - neutralsAlive;
+  // Neutral players (Jester, Executioner…) belong to neither side: Townies win when no villain is left (and a Townie survives),
+  // Villains win when they equal or outnumber everybody else (Townies + Neutrals).
+  const baseKind = aliveList.length === 0 ? 'none' : villains === 0 ? (towns > 0 ? 'townie' : 'none') : villains >= towns + neutralsAlive ? 'villain' : null;
   const co = game.assignments.filter((a) => (a.role.winOnVote && a.votedOut && !a.alive) || (a.role.winOnTarget && a.won));
   const coNames = [...new Set(co.map((a) => a.role.name))];
   const winText = !baseKind ? null
@@ -1549,21 +2321,25 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
   const winKey = baseKind ? `${baseKind}:${co.map((a) => a.player.id).sort().join(',')}` : null;
   const winner = winText;
   useEffect(() => { if (!winKey) setDismissed(null); }, [winKey]);
-  const gameOver = !!winKey && dismissed !== winKey;
+  const gameOver = !!winKey && dismissed !== winKey && revenge.length === 0;
   // night music / day music
   useEffect(() => { if (!gameOver) Sound.setTrack(night ? 'night' : 'day'); }, [night, gameOver]);
 
   const step = inSteps ? steps[stepIdx] : null;
   const rid = step ? step.role.id : null;
+  const ghost = !!(step && step.ghost);            // nobody can really use this power (dead / used up / too early): call it anyway
   const selfOnly = !!(step && step.role.selfAction);
   // roles with canTargetSame === false (e.g. werewolf, hunter) cannot pick players holding the same role;
-  // "picks a dead player" roles (Retributionist) choose among the dead
+  // "picks a dead player" roles (Retributionist) choose among the dead; a ghost step shows everyone (the choice is ignored)
   const targetList = step
-    ? (step.role.targetDead ? game.assignments.filter((a) => !a.alive) : aliveList.filter((a) => step.role.canTargetSame !== false || a.role.id !== rid))
+    ? (ghost ? game.assignments
+      : step.role.targetDead ? game.assignments.filter((a) => !a.alive)
+      : aliveList.filter((a) => step.role.canTargetSame !== false || a.role.id !== rid))
     : [];
-  const need = step ? Math.max(1, Math.min(step.role.targets || 1, targetList.length)) : 1;
+  const perHolder = !!(step && step.role.perHolder && !ghost);      // e.g. 2 active Hunters = 2 targets
+  const need = step ? Math.max(1, Math.min(perHolder ? step.holders.length : (step.role.targets || 1), targetList.length)) : 1;
   const picks = step ? (actions[rid] || []) : [];
-  const ready = picks.includes('none') || picks.includes('self') || picks.length === need;
+  const ready = ghost || picks.includes('none') || picks.includes('self') || picks.length === need;
   const toggle = (pid) => {
     let next;
     if (need === 1) next = [pid];
@@ -1574,12 +2350,54 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
     setActions({ ...actions, [rid]: next });
   };
   const firstPick = picks.find((x) => x !== 'none' && x !== 'self');
-  const seerTarget = step && rid === 'seer' && firstPick ? find(firstPick) : null;
-  const hexTarget = step && rid === 'hexer' && firstPick ? find(firstPick) : null;
-  const usesLeft = step && step.role.uses > 0 ? Math.max(0, ...step.holders.map((h) => step.role.uses - ((find(h.id) || {}).used || 0))) : null;
+  const seerTarget = step && !ghost && rid === 'seer' && firstPick ? find(firstPick) : null;
+  const hexTarget = step && !ghost && rid === 'hexer' && firstPick ? find(firstPick) : null;
+  const usesLeft = step && !ghost && step.role.uses > 0 ? Math.max(0, ...step.holders.map((h) => step.role.uses - ((find(h.id) || {}).used || 0))) : null;
   const goStep = (d) => { setStepIdx(stepIdx + d); setShowHolders(false); };
 
   const bg = night ? '#0d1030' : '#3a2f12';
+
+  // ---------- Avenger's revenge (comes before everything else, even the game-over screen) ----------
+  if (revenge.length > 0 && find(revenge[0])) {
+    const av = find(revenge[0]);
+    const rlist = game.assignments.filter((a) => a.alive && a.player.id !== av.player.id && (av.role.canTargetSame !== false || a.role.id !== av.role.id));
+    return (
+      <View style={{ flex: 1, backgroundColor: '#2a0f16' }}>
+        <Header title="🗡️ Avenger's revenge" onBack={() => {}} />
+        <ScrollView contentContainerStyle={{ padding: 16 }}>
+          <View style={{ alignItems: 'center', marginBottom: 12 }}>
+            <PopIn from={0.2}><RoleAvatar role={av.role} size={90} /></PopIn>
+            <Text style={[s.title, { marginTop: 8, textAlign: 'center' }]}>{av.player.name} is out!</Text>
+            <Text style={[s.rowText, { fontWeight: '400', textAlign: 'center', marginTop: 8 }]}>
+              Before anything else, the {av.role.name} chooses one player to take down.
+            </Text>
+          </View>
+          {rlist.length === 0 && <Text style={[s.sub, { textAlign: 'center' }]}>Nobody can be chosen.</Text>}
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap, marginBottom: gap }}>
+            {rlist.map((a, idx) => {
+              const on = revSel === a.player.id;
+              return (
+                <PopIn key={a.player.id} delay={idx * 45} from={0.6} style={{ width: cardW }}>
+                  <TouchableOpacity activeOpacity={0.85} style={[s.card, { width: '100%' }, on && s.cardOn]} onPress={() => setRevSel(a.player.id)}>
+                    <View>
+                      <Avatar uri={a.player.photo} fallback={a.player.name[0]?.toUpperCase()} size={Math.min(72, cardW - 40)} />
+                      {on && <PopIn from={0.1} style={s.badge}><Text style={{ fontSize: 13 }}>🎯</Text></PopIn>}
+                    </View>
+                    <Text style={s.cardName} numberOfLines={1}>{a.player.name}</Text>
+                  </TouchableOpacity>
+                </PopIn>
+              );
+            })}
+          </View>
+        </ScrollView>
+        <View style={s.footer}>
+          {rlist.length === 0
+            ? <Btn title="Continue" onPress={doRevenge} />
+            : <Btn title={revSel ? `🗡️ Take down ${find(revSel).player.name}` : 'Choose a player'} kind="danger" sfx="none" disabled={!revSel} onPress={doRevenge} />}
+        </View>
+      </View>
+    );
+  }
 
   if (gameOver) {
     return <GameOver winner={winner} winKind={baseKind} assignments={game.assignments} onKeep={() => setDismissed(winKey)} onAward={onAward} onRematch={onRematch} onExit={onExit} />;
@@ -1605,9 +2423,22 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
               </Text>
               {usesLeft != null && <Text style={[s.sub, { marginTop: 6 }]}>Uses left: {usesLeft}</Text>}
               <TouchableOpacity onPress={() => setShowHolders(!showHolders)} style={{ marginTop: 8 }}>
-                <Text style={s.link}>{showHolders ? `Playing: ${step.holders.map((p) => p.name).join(', ')}` : 'Show who has this role'}</Text>
+                <Text style={s.link}>{showHolders ? `Playing: ${step.all.map((p) => (find(p.id).alive ? p.name : `${p.name} (dead)`)).join(', ')}` : 'Show who has this role'}</Text>
               </TouchableOpacity>
             </View>
+
+            {ghost && (
+              <View style={[s.row, { backgroundColor: '#3a3320', borderColor: '#ffcf70' }]}>
+                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>
+                  👻 Nobody can use this power right now (dead, voted out or unavailable). Call it out anyway so nobody can tell — whatever is chosen has no effect.
+                </Text>
+              </View>
+            )}
+            {step.role.targetDead && (
+              <View style={[s.row, { backgroundColor: '#262a4d' }]}>
+                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>🤫 Reminder: dead players should still sleep (eyes closed).</Text>
+              </View>
+            )}
 
             {selfOnly ? (
               <>
@@ -1623,16 +2454,20 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
             ) : (
               <>
                 <Text style={[s.label, { marginLeft: 4 }]}>
-                  {step.role.targetDead ? 'Choose a dead player' : need > 1 ? `Choose ${need} players (${picks.filter((x) => x !== 'none').length}/${need})` : 'Chosen player'}
+                  {step.role.targetDead && !ghost ? 'Choose a dead player' : perHolder && need > 1 ? `Choose ${need} players — one target for each ${step.role.name} (${picks.filter((x) => x !== 'none').length}/${need})`
+                    : need > 1 ? `Choose ${need} players (${picks.filter((x) => x !== 'none').length}/${need})` : 'Chosen player'}
                 </Text>
-                {step.role.canTargetSame === false && !step.role.targetDead && <Text style={[s.sub, { marginLeft: 4, marginBottom: 6 }]}>Players with the same role can't be chosen.</Text>}
+                {perHolder && need > 1 && step.holders.map((h, i) => (
+                  <Text key={h.id} style={[s.sub, { marginLeft: 4 }]}>{h.name} → {picks[i] && picks[i] !== 'none' ? find(picks[i]).player.name : '…'}</Text>
+                ))}
+                {step.role.canTargetSame === false && !step.role.targetDead && !ghost && <Text style={[s.sub, { marginLeft: 4, marginBottom: 6 }]}>Players with the same role can't be chosen.</Text>}
                 {targetList.length === 0 && <Text style={[s.sub, { marginLeft: 4, marginBottom: 6 }]}>Nobody can be chosen.</Text>}
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap, marginBottom: gap }}>
                   {targetList.map((a, idx) => {
                     const on = picks.includes(a.player.id);
                     return (
                       <PopIn key={rid + a.player.id} delay={idx * 45} from={0.6} style={{ width: cardW }}>
-                        <TouchableOpacity activeOpacity={0.85} style={[s.card, { width: '100%' }, on && s.cardOn]} onPress={() => toggle(a.player.id)}>
+                        <TouchableOpacity activeOpacity={0.85} style={[s.card, { width: '100%' }, on && s.cardOn, ghost && !a.alive && { opacity: 0.5 }]} onPress={() => toggle(a.player.id)}>
                           <View>
                             <Avatar uri={a.player.photo} fallback={a.player.name[0]?.toUpperCase()} size={Math.min(72, cardW - 40)} />
                             {on && <PopIn from={0.1} style={s.badge}><Text style={{ fontSize: 13 }}>🎯</Text></PopIn>}
@@ -1651,9 +2486,9 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
             )}
 
             {seerTarget && (
-              <View style={[s.row, { justifyContent: 'center', backgroundColor: seerTarget.role.team === 'Villain' ? '#5a1b25' : '#1b4d38' }]}>
+              <View style={[s.row, { justifyContent: 'center', backgroundColor: seerTarget.role.team === 'Villain' ? '#5a1b25' : seerTarget.role.team === 'Neutral' ? '#5a4a14' : '#1b4d38' }]}>
                 <Text style={s.rowText}>
-                  🔮 {seerTarget.player.name} is a {seerTarget.role.team === 'Villain' ? 'VILLAIN 🐺' : 'TOWNIE 🏘️'}
+                  🔮 {seerTarget.player.name} is a {seerTarget.role.team === 'Villain' ? 'VILLAIN 🐺' : seerTarget.role.team === 'Neutral' ? 'NEUTRAL ⚖️ (not a villain)' : 'TOWNIE 🏘️'}
                 </Text>
               </View>
             )}
@@ -1681,16 +2516,17 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
               <Text style={s.title}>Night summary</Text>
               <Text style={s.sub}>Only you (the moderator) should see this.</Text>
             </View>
-            {steps.length === 0 && <Text style={[s.sub, { textAlign: 'center' }]}>No roles with a night action are available tonight.</Text>}
+            {steps.length === 0 && <Text style={[s.sub, { textAlign: 'center' }]}>No roles with a night action are in this game.</Text>}
             {steps.map((st) => {
               const acts = actions[st.role.id] || [];
               const ids = acts.filter((x) => x !== 'none' && x !== 'self');
               const t = ids.length ? find(ids[0]) : null;
               const names = ids.map((id) => find(id).player.name).join(st.role.id === 'transporter' ? ' ↔ ' : ', ');
-              const line = st.role.selfAction ? (acts.includes('self') ? '→ On alert' : '→ Stayed home')
+              const line = st.ghost ? '👻 dead / unavailable — no effect'
+                : st.role.selfAction ? (acts.includes('self') ? '→ On alert' : '→ Stayed home')
                 : t ? `→ ${names}${st.role.id === 'seer' ? ` (${t.role.team})` : ''}${st.role.id === 'police' ? ' (silenced tomorrow)' : ''}` : '→ No one';
               return (
-                <View key={st.role.id} style={s.row}>
+                <View key={st.role.id} style={[s.row, st.ghost && { opacity: 0.6 }]}>
                   <RoleAvatar role={st.role} size={40} />
                   <View style={{ flex: 1 }}>
                     <Text style={s.rowText}>{st.role.name}</Text>
@@ -1752,7 +2588,7 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
             renderItem={({ item }) => (
               <TouchableOpacity activeOpacity={0.85}
                 style={[s.card, { width: cardW, marginBottom: gap }, !item.alive && { opacity: 0.4 }, sel === item.player.id && s.cardOn]}
-                onPress={() => setSel(sel === item.player.id ? null : item.player.id)} onLongPress={() => setInfo(item.role)}>
+                onPress={() => setSel(sel === item.player.id ? null : item.player.id)} onLongPress={() => setInfo(item)}>
                 <View>
                   <Avatar uri={item.player.photo} fallback={item.player.name[0]?.toUpperCase()} size={Math.min(72, cardW - 40)} />
                   <Text style={s.stateBadge}>{item.alive ? '❤️' : '💀'}</Text>
@@ -1762,6 +2598,7 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
                 <Text style={[s.cardName, !item.alive && { textDecorationLine: 'line-through' }]} numberOfLines={1}>{item.player.name}</Text>
                 {reveal && <Text style={s.sub} numberOfLines={1}>{item.role.name}</Text>}
                 {reveal && <View style={{ alignSelf: 'center' }}><Tag team={item.role.team} /></View>}
+                {reveal && !!item.target && !!find(item.target) && <Text style={[s.sub, { color: '#ffd66b', fontSize: 12 }]} numberOfLines={1}>🎯 {find(item.target).player.name}</Text>}
               </TouchableOpacity>
             )}
           />
@@ -1793,11 +2630,16 @@ function Game({ game, setGame, roles, onExit, onRematch, onAward }) {
           <View style={s.modal}>
             {info && (<>
               <View style={{ alignItems: 'center' }}>
-                <RoleAvatar role={info} size={90} />
-                <Text style={[s.title, { marginTop: 8 }]}>{info.name}</Text>
-                <View style={{ alignSelf: 'center' }}><Tag team={info.team} /></View>
+                <RoleAvatar role={info.role} size={90} />
+                <Text style={[s.title, { marginTop: 8 }]}>{info.role.name}</Text>
+                <View style={{ alignSelf: 'center' }}><Tag team={info.role.team} /></View>
               </View>
-              <Text style={[s.rowText, { marginVertical: 14, fontWeight: '400' }]}>{info.desc || 'No description.'}</Text>
+              <Text style={[s.rowText, { marginVertical: 14, fontWeight: '400' }]}>{info.role.desc || 'No description.'}</Text>
+              {!!info.target && !!find(info.target) && (
+                <Text style={[s.rowText, { color: '#ffd66b', marginBottom: 14 }]}>
+                  🎯 Target: {find(info.target).player.name}{find(info.target).alive ? '' : ' (dead)'}
+                </Text>
+              )}
               <Btn title="Close" sfx="deny" onPress={() => setInfo(null)} />
             </>)}
           </View>
@@ -1818,7 +2660,7 @@ const computeResult = (assignments, kind) => {
     let won = false;
     if (a.role.winOnVote) won = !!a.votedOut && !a.alive;
     else if (a.role.winOnTarget) won = !!a.won;
-    else won = a.role.team === (kind === 'townie' ? 'Townie' : 'Villain');
+    else won = a.role.team !== 'Neutral' && a.role.team === (kind === 'townie' ? 'Townie' : 'Villain');   // Neutral roles only win through their own goal
     if (won) gains[a.player.id] = a.role.ratingGain ?? 10;
   });
   return gains;
@@ -1906,6 +2748,7 @@ const s = StyleSheet.create({
   chip: { flex: 1, backgroundColor: '#262a4d', padding: 12, borderRadius: 10, alignItems: 'center' },
   chipTown: { backgroundColor: '#1f6b4a' },
   chipVill: { backgroundColor: '#7a1f2b' },
+  chipNeut: { backgroundColor: '#8a6a14' },
   card: { backgroundColor: '#1e2140', borderRadius: 16, paddingVertical: 12, paddingHorizontal: 6, alignItems: 'center', borderWidth: 2, borderColor: 'transparent' },
   cardOn: { borderColor: '#5b6cff', backgroundColor: '#262a55' },
   cardName: { color: '#fff', fontWeight: '700', fontSize: 14, marginTop: 8, marginBottom: 2, textAlign: 'center' },

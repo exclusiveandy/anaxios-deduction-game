@@ -9,9 +9,12 @@ A mobile **Werewolf-style game moderator** built with Expo / React Native. The m
 - **Available Roles** – fully customizable roles (name, team, picture, description, night action, rating points, special rules).
 - **Night / Day cycle** – the moderator wakes each role one by one, then the night summary shows what happened. Day has a discussion timer and select-then-confirm voting.
 - **Default roles** – Villager, Doctor, Seer, Jester, Avenger, Werewolf, Police, Mayor, Hunter, Vampire, Bodyguard, Transporter, Veteran, Executioner, Retributionist, Hexer.
-- **Win logic** – Townies or Villains win; the Jester (voted out) and the Executioner (target voted out) share the win.
+- **Win logic** – Townies or Villains win. Jester and Executioner are **Neutral** (neither Townie nor Villain): they win only through their own goal (Jester voted out, Executioner's target voted out), alongside the winning team. Villains win when they equal or outnumber Townies + Neutrals.
 - **Ratings** – players only ever gain points; saved when the moderator taps "Save ratings…" at the end of a game.
 - **Impostor mode** – a separate party game: pick players, pick word categories, choose how many impostors (up to everyone), then pass the phone so each player sees the secret word or "IMPOSTOR".
+- **Guide** – swipeable step-by-step instructions for the Werewolf, Impostor and Reverse games, including a live role cheat sheet.
+- **Reverse game** – say a word, hear it backwards, copy the backwards sound, and the group guesses the original word.
+- **Resumes after sleep** – if the phone sleeps or the system closes the app, it comes back to the same screen and game (up to 12 hours).
 - **Music and sound effects**, animations, screen kept awake during a game.
 - All data (players, roles, ratings) is stored **on the device** (AsyncStorage). Nothing is sent to a server.
 
@@ -113,7 +116,7 @@ Useful commands while the server is running:
 **Required packages** (installed with `npx expo install`, which picks versions matching your SDK):
 
 ```bash
-npx expo install @react-native-async-storage/async-storage expo-image-picker expo-keep-awake expo-status-bar expo-audio
+npx expo install @react-native-async-storage/async-storage expo-image-picker expo-keep-awake expo-status-bar expo-audio react-native-webview
 ```
 
 ### `app.json`
@@ -263,9 +266,29 @@ Jester +40 · Executioner +30 · Werewolf +25 · Townie roles +15 · Vampire +10
 
 ---
 
+### Reverse game (how to play)
+
+1. Main menu → **Reverse Game** → pick one or more categories. A random word is chosen.
+2. **Say the word:** the speaker taps to see the word, records themselves saying it, then stops.
+3. **Listen backwards:** the app plays the recording reversed. Listen as often as you like.
+4. **Copy it:** the speaker records themselves imitating the backwards sound.
+5. **Guess:** the app plays the imitation reversed, and everyone guesses the original word. Tap **Reveal the word** to check.
+
+**Difficulty and categories:** pick Easy (1–2 syllables), Medium (3–4), Hard (5–8) or Mixed, then one or more categories (Film Directors, Athletes, Singers & Bands, Actors, Movies, Food, Animals, Places, Everyday Objects). The word lists live in `reverseWords.js` — add your own words or categories there.
+
+It needs the microphone. Everything is processed on the phone. The recordings are temporary and never uploaded.
+Add the microphone text to the expo-audio plugin in `app.json` (and keep `react-native-webview` installed):
+
+```json
+"plugins": [
+  ["expo-image-picker", { "photosPermission": "Allow Anaxios to access your photos to set player and role pictures." }],
+  ["expo-audio", { "microphonePermission": "Allow Anaxios to use the microphone for the Reverse game." }]
+]
+```
+
 ### Impostor mode (how to play)
 
-1. Main menu → **Impostor** → tick the players (minimum 3).
+1. Main menu → **Impostor Game** → tick the players (minimum 3).
 2. Choose one or more **categories**. The secret word is picked at random from them. Tap **Edit my own words** to type your own list (saved on the device).
 3. Choose the **number of impostors** (1 up to everyone). Optional: let impostors see the category hint, or know each other.
 4. Pass the phone: each player taps *Show my card*, sees either the secret word or **IMPOSTOR**, then hides it and passes it on.
@@ -280,7 +303,7 @@ Jester +40 · Executioner +30 · Werewolf +25 · Townie roles +15 · Vampire +10
 ```bash
 npx create-expo-app@latest anaxios-moderator --template blank
 cd anaxios-moderator
-npx expo install @react-native-async-storage/async-storage expo-image-picker expo-keep-awake expo-status-bar expo-audio
+npx expo install @react-native-async-storage/async-storage expo-image-picker expo-keep-awake expo-status-bar expo-audio react-native-webview
 ```
 
 Then:
