@@ -334,3 +334,14 @@ Commit `App.js`, `app.json`, `package.json`, `package-lock.json`, `eas.json` and
 ## License
 
 Add your preferred license here.
+
+
+## Lobby Mode (online play)
+
+Play on several phones: the host creates a lobby, shares the 5-letter code, players join, and each player sees their own secret card on their own phone. Includes a lobby chat, private whispers, report and block, and host controls (remove a player, +1 minute, reveal). Impostor is available now; online Werewolf and the "will" notes are the next stage.
+
+**Setup:** follow `LOBBY_SETUP.md` (free Firebase project, paste two values into `firebaseConfig.js`, publish `firebase-rules.json`).
+
+**Google Play Data safety form** (Policy → App content → Data safety) must now say the app collects: *Personal info → Name* (display name), *App activity / Messages → In-app messages* (chat), *Device or other IDs → User ID* (anonymous Firebase ID). Mark them as collected, processed by a service provider (Firebase), not shared for advertising, encrypted in transit, and deletable on request. Because the app has chat, also complete the *User-generated content* declaration (the app has report and block). Upload the updated `privacy-policy.html`.
+
+**Ratings and Google accounts:** guests get an online rating tied to their phone; "Sign in with Google" links it to a Google account so it follows the player. After each round the host chooses who won (impostors caught / got away) and every phone adds its own points. A leaderboard shows the top 10. Account deletion is in the app. Setup steps are in `LOBBY_SETUP.md` (section "Google accounts and ratings"). For the Data safety form also declare *Personal info → Email address* (only if Google sign-in is used) and mark that users can request deletion.

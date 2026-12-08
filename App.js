@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, FlatList, Image, ImageBackground, Modal, Switch, KeyboardAvoidingView, useWindowDimensions,
-  StyleSheet, SafeAreaView, ScrollView, Alert, Platform, AppState, Animated, Easing, Pressable, StatusBar as RNStatusBar,
+  StyleSheet, SafeAreaView, ScrollView, Alert, Platform, AppState, Animated, Easing, Pressable, Share, StatusBar as RNStatusBar,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -11,6 +11,8 @@ import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import * as ExpoAudio from 'expo-audio';   // recording (Reverse game)
 import { WebView } from 'react-native-webview';   // reverses + plays the recordings (Reverse game)
 import { IMPOSTOR_CATEGORIES } from './impostorWords';
+import { createLobbyApi, dealRound, cleanCode, cleanName, MAX_PLAYERS } from './lobbyApi';
+import { FIREBASE } from './firebaseConfig';
 import { REVERSE_CATEGORIES, REVERSE_LEVELS, reverseWordsFor } from './reverseWords';
 
 /* ---------- audio ---------- */
@@ -565,6 +567,7 @@ export default function App() {
   const [customWords, setCustomWords] = useState([]);
   const [imp, setImp] = useState({ cats: {}, count: 1, hints: 3, seeCat: false, mins: 3, seeMates: false, deal: null });
   const seenWords = useRef(new Set());   // words already used this session (avoids repeats)
+  const [lobby, setLobby] = useState(null);   // Lobby mode: { code, name }
   const [rev, setRev] = useState({ cats: {}, level: 'easy', word: null, category: null });   // Reverse game
   const seenRev = useRef(new Set());
   const [snapInit, setSnapInit] = useState(null);   // saved Werewolf-game state to restore after the app was closed / the phone slept
@@ -669,12 +672,15 @@ export default function App() {
           if (o && o.ts && Date.now() - o.ts < SESSION_MAX_AGE && o.screen && o.screen !== 'home') {
             const bad = (['reveal', 'game'].includes(o.screen) && !o.game)
               || (['imp-reveal', 'imp-play'].includes(o.screen) && !(o.imp && o.imp.deal))
-              || (o.screen === 'rev-play' && !(o.rev && o.rev.word));
+              || (o.screen === 'rev-play' && !(o.rev && o.rev.word))
+              || (o.screen === 'lob-room' && !(o.lobby && o.lobby.code))
+              || o.screen === 'lob-home';
             if (!bad) {
               if (o.selected) setSelected(o.selected);
               if (o.counts) setCounts(o.counts);
               if (o.imp) setImp(o.imp);
               if (o.rev) setRev(o.rev);
+              if (o.lobby) setLobby(o.lobby);
               if (o.game) setGame(o.game);
               if (o.snap && o.screen === 'game') setSnapInit(o.snap);
               setScreen(o.screen);
@@ -700,21 +706,21 @@ export default function App() {
   useEffect(() => {
     if (!loaded) return;
     if (screen.indexOf('rev-') === 0) Sound.pauseMusic();
-    else if (screen.indexOf('imp-') === 0) Sound.setTrack('day');
+    else if (screen.indexOf('imp-') === 0 || screen.indexOf('lob-') === 0) Sound.setTrack('day');
     else if (screen !== 'game') Sound.setTrack('main');
   }, [screen, loaded]);
   // save where we are (debounced) so the app can come back after the phone sleeps
-  latest.current = { loaded, screen, game, imp, rev, selected, counts, snapInit };
+  latest.current = { loaded, screen, game, imp, rev, lobby, selected, counts, snapInit };
   const persistNow = () => {
     const L = latest.current;
     if (!L.loaded) return;
     let snap = null;
     try { snap = snapGetter.current ? snapGetter.current() : null; } catch (e) {}
-    const data = { ts: Date.now(), screen: L.screen, game: L.game, imp: L.imp, rev: L.rev, selected: L.selected, counts: L.counts, snap: snap || (L.screen === 'game' ? L.snapInit : null) };
+    const data = { ts: Date.now(), screen: L.screen, game: L.game, imp: L.imp, rev: L.rev, lobby: L.lobby, selected: L.selected, counts: L.counts, snap: snap || (L.screen === 'game' ? L.snapInit : null) };
     AsyncStorage.setItem(SESSION_KEY, JSON.stringify(data)).catch(() => {});
   };
   const schedulePersist = () => { clearTimeout(persistTimer.current); persistTimer.current = setTimeout(persistNow, 400); };
-  useEffect(() => { if (loaded) schedulePersist(); }, [screen, game, imp, rev, selected, counts, loaded]);
+  useEffect(() => { if (loaded) schedulePersist(); }, [screen, game, imp, rev, lobby, selected, counts, loaded]);
   // rating only ever goes up: gains = { playerId: points }
   const awardGains = (gains) => setPlayers((ps) => ps.map((p) => (gains[p.id] ? { ...p, rating: (p.rating || 0) + gains[p.id] } : p)));
   const toggleMute = () => {
@@ -785,7 +791,7 @@ export default function App() {
 
   let body = null;
   if (!loaded) body = <View style={s.center}><Text style={s.sub}>Loading…</Text></View>;
-  else if (screen === 'home') body = <Home go={setScreen} onNew={() => { setSelected({}); setScreen('pick'); }} onImpostor={() => { setSelected({}); setScreen('imp-pick'); }} onReverse={() => setScreen('rev-cat')} muted={muted} onToggleMute={toggleMute} />;
+  else if (screen === 'home') body = <Home go={setScreen} onNew={() => { setSelected({}); setScreen('pick'); }} onImpostor={() => { setSelected({}); setScreen('imp-pick'); }} onReverse={() => setScreen('rev-cat')} onLobby={() => setScreen('lob-home')} muted={muted} onToggleMute={toggleMute} />;
   else if (screen === 'library') body = <Library players={players} setPlayers={setPlayers} onBack={() => setScreen('home')} />;
   else if (screen === 'roles') body = <Roles roles={roles} setRoles={setRoles} onBack={() => setScreen('home')} />;
   else if (screen === 'pick') body = (
@@ -841,6 +847,8 @@ export default function App() {
     <ImpPlay deal={imp.deal} onAgain={startImpostor} onSettings={() => setScreen('imp-setup')} onExit={() => { setImp({ ...imp, deal: null }); setScreen('home'); }} />
   );
   else if (screen === 'guide') body = <Guide roles={roles} onBack={() => setScreen('home')} />;
+  else if (screen === 'lob-home') body = <LobbyHome onBack={() => setScreen('home')} onEnter={(l) => { setLobby(l); setScreen('lob-room'); }} />;
+  else if (screen === 'lob-room' && lobby) body = <LobbyRoom lobby={lobby} onExit={() => { setLobby(null); setScreen('home'); }} />;
   else if (screen === 'rev-cat') body = (
     <ImpCategories title="Reverse Game" hideCustom custom={[]} cats={revCats} header={revLevelPicker} picked={rev.cats} setPicked={(m) => setRev({ ...rev, cats: m })} onSaveCustom={() => {}}
       onBack={() => setScreen('home')} onNext={startReverse} />
@@ -873,7 +881,7 @@ export default function App() {
 }
 
 /* ---------- home ---------- */
-function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
+function Home({ go, onNew, onImpostor, onReverse, onLobby, muted, onToggleMute }) {
   const zoom = useRef(new Animated.Value(0)).current;
   useEffect(() => {   // slow "breathing" zoom on the wallpaper
     const loop = Animated.loop(Animated.sequence([
@@ -895,6 +903,7 @@ function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
           <FadeUp delay={150} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Werewolf Game" onPress={onNew} style={[s.wide, { backgroundColor: '#e0952b' }]} /></FadeUp>
           <FadeUp delay={260} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Impostor Game" onPress={onImpostor} style={[s.wide, { backgroundColor: '#b3303f' }]} /></FadeUp>
           <FadeUp delay={370} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Reverse Game" onPress={onReverse} style={[s.wide, { backgroundColor: '#2f8f83' }]} /></FadeUp>
+          <FadeUp delay={430} dy={30} style={{ alignItems: 'stretch' }}><Btn title="🌐 Lobby Mode (Online)" onPress={onLobby} style={[s.wide, { backgroundColor: '#3a6fd8' }]} /></FadeUp>
           <FadeUp delay={480} dy={30} style={{ alignItems: 'stretch' }}>
             <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
               <View style={{ flex: 1 }}><Btn title="Players Library" kind="ghost" onPress={() => go('library')} style={s.menuGhost} /></View>
@@ -1579,6 +1588,476 @@ function ImpPlay({ deal, onAgain, onSettings, onExit }) {
             </View>
           </>
         )}
+      </View>
+    </View>
+  );
+}
+
+/* ---------- LOBBY MODE: play on several phones. The host's phone deals the roles, everybody sees their own card ---------- */
+const lobbyApi = createLobbyApi({ config: FIREBASE, storage: AsyncStorage });
+// Google sign-in is a native module: it only exists in an APK built with it (not in Expo Go), so load it defensively
+let GoogleSDK = null;
+try { GoogleSDK = require('@react-native-google-signin/google-signin'); } catch (e) { GoogleSDK = null; }
+const LOBBY_NAME_KEY = 'ww_lobby_name_v1';
+const BLOCK_KEY = 'ww_blocked_v1';
+const DEFAULT_LOBBY = () => ({ count: 1, hints: 3, mins: 3, seeCat: false, seeMates: false, cats: Object.fromEntries(IMPOSTOR_CATEGORIES.map((c) => [c.id, true])) });
+const lastId = (l) => (l.length ? l[l.length - 1].id : '');
+
+function LobbyHome({ onBack, onEnter }) {
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [acct, setAcct] = useState(null);       // { linked, email }
+  const [prof, setProf] = useState(null);       // { rating, games, wins }
+  const [board, setBoard] = useState(null);     // leaderboard rows when open
+  useEffect(() => { AsyncStorage.getItem(LOBBY_NAME_KEY).then((v) => { if (v) setName(v); }).catch(() => {}); }, []);
+  const refresh = async () => {
+    if (!lobbyApi.configured) return;
+    try { setAcct(await lobbyApi.account()); setProf(await lobbyApi.profile()); } catch (e) {}
+  };
+  useEffect(() => { refresh(); }, []);
+  const googleIn = async () => {
+    if (!GoogleSDK || !FIREBASE.googleWebClientId) return Alert.alert('Google sign-in is not set up', 'This build needs the Google sign-in package and a Web client ID (see LOBBY_SETUP.md, step "Google accounts"). You can keep playing as a guest.');
+    setBusy(true);
+    try {
+      const G = GoogleSDK.GoogleSignin;
+      G.configure({ webClientId: FIREBASE.googleWebClientId });
+      await G.hasPlayServices();
+      const r = await G.signIn();
+      if (r && r.type === 'cancelled') { setBusy(false); return; }
+      const idToken = (r && r.data && r.data.idToken) || (r && r.idToken);
+      if (!idToken) throw new Error('Google did not return a sign-in token');
+      const res = await lobbyApi.googleSignIn(idToken);
+      if (!name && res.name) setName(cleanName(res.name));
+      await refresh();
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (!/cancel/i.test(msg)) Alert.alert('Google sign-in failed', msg);
+    }
+    setBusy(false);
+  };
+  const googleOut = () => Alert.alert('Sign out?', 'You will play as a new guest on this phone. Sign in again to get your rating back.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Sign out', style: 'destructive', onPress: async () => { try { if (GoogleSDK) await GoogleSDK.GoogleSignin.signOut(); } catch (e) {} await lobbyApi.signOut(); setProf(null); await refresh(); } },
+  ]);
+  const deleteAcct = () => Alert.alert('Delete my account?', 'This permanently deletes your online profile and rating. This cannot be undone.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: async () => {
+      try { await lobbyApi.deleteAccount(); try { if (GoogleSDK) await GoogleSDK.GoogleSignin.signOut(); } catch (e) {} setProf(null); setBoard(null); await refresh(); Alert.alert('Deleted', 'Your online profile was deleted.'); }
+      catch (e) { Alert.alert('Could not delete', String((e && e.message) || e)); }
+    } },
+  ]);
+  const openBoard = async () => { if (board) return setBoard(null); try { setBoard(await lobbyApi.leaderboard()); } catch (e) { Alert.alert('Could not load the leaderboard', String((e && e.message) || e)); } };
+  const go = async (host) => {
+    const n = cleanName(name);
+    if (!n) return Alert.alert('Your name', 'Type the name other players will see.');
+    if (!host && cleanCode(code).length !== 5) return Alert.alert('Lobby code', 'Type the 5-character code from the host.');
+    setBusy(true);
+    try {
+      AsyncStorage.setItem(LOBBY_NAME_KEY, n).catch(() => {});
+      if (host) onEnter({ code: await lobbyApi.createLobby(n, DEFAULT_LOBBY()), name: n });
+      else { const r = await lobbyApi.joinLobby(code, n); onEnter({ code: r.code, name: n }); }
+    } catch (e) { Alert.alert(host ? 'Could not create the lobby' : 'Could not join', String((e && e.message) || e)); }
+    setBusy(false);
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Lobby Mode" onBack={onBack} />
+      <ScrollView contentContainerStyle={{ padding: 16 }} keyboardShouldPersistTaps="handled">
+        <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 12 }]}>
+          Everybody plays on their own phone. The host creates a lobby and shares the code; each player sees their own card privately. Impostor is available online now — Werewolf is coming next.
+        </Text>
+        {!lobbyApi.configured ? (
+          <View style={[s.row, { backgroundColor: '#3a3320', borderColor: '#ffcf70', alignItems: 'flex-start' }]}>
+            <Text style={[s.rowText, { flex: 1, fontWeight: '400', lineHeight: 21 }]}>
+              ⚙️ Lobby Mode is not set up yet. The app owner needs to add the free Firebase keys in firebaseConfig.js and the rules from firebase-rules.json (see LOBBY_SETUP.md). The other game modes work without it.
+            </Text>
+          </View>
+        ) : (
+          <>
+            <View style={[s.row, { flexDirection: 'column', alignItems: 'flex-start' }]}>
+              <Text style={s.rowText}>{acct && acct.linked ? `✅ Signed in${acct.email ? ` as ${acct.email}` : ''}` : '👤 Playing as a guest'}</Text>
+              <Text style={s.sub}>{prof ? `⭐ Rating ${prof.rating || 0} · ${prof.games || 0} games · ${prof.wins || 0} wins` : 'No rating yet — play a round to get one.'}</Text>
+              {!(acct && acct.linked) && <Text style={[s.sub, { marginTop: 4, fontSize: 12 }]}>Guests keep their rating only on this phone. Sign in with Google to keep it on any phone.</Text>}
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 14, marginTop: 8 }}>
+                {acct && acct.linked ? (
+                  <>
+                    <TouchableOpacity onPress={googleOut}><Text style={s.link}>Sign out</Text></TouchableOpacity>
+                    <TouchableOpacity onPress={deleteAcct}><Text style={{ color: '#ff8a8a', fontWeight: '700', fontSize: 16 }}>Delete my account</Text></TouchableOpacity>
+                  </>
+                ) : <TouchableOpacity onPress={googleIn} disabled={busy}><Text style={s.link}>Sign in with Google</Text></TouchableOpacity>}
+                <TouchableOpacity onPress={openBoard}><Text style={s.link}>{board ? 'Hide leaderboard' : '🏆 Leaderboard'}</Text></TouchableOpacity>
+              </View>
+              {board && board.length === 0 && <Text style={[s.sub, { marginTop: 8 }]}>No ratings yet.</Text>}
+              {board && board.map((b, i) => (
+                <Text key={b.uid} style={[s.rowText, { fontWeight: '400', marginTop: 6 }]}>{i + 1}. {b.name || 'Player'} — ⭐ {b.rating || 0}</Text>
+              ))}
+            </View>
+            <Text style={s.label}>Your name</Text>
+            <TextInput style={s.input} placeholder="Name shown to other players" placeholderTextColor="#777" maxLength={16} value={name} onChangeText={setName} />
+            <View style={{ height: 14 }} />
+            <Btn title="＋ Create a lobby (I'm the host)" onPress={() => go(true)} disabled={busy} />
+            <Text style={[s.sub, { textAlign: 'center', marginVertical: 14 }]}>— or join a friend —</Text>
+            <TextInput style={[s.input, { textAlign: 'center', fontSize: 28, letterSpacing: 6, fontWeight: '800' }]} placeholder="CODE" placeholderTextColor="#555"
+              autoCapitalize="characters" autoCorrect={false} maxLength={5} value={code} onChangeText={(t) => setCode(cleanCode(t))} />
+            <View style={{ height: 10 }} />
+            <Btn title="Join lobby" kind="ghost" onPress={() => go(false)} disabled={busy} />
+            {busy && <Text style={[s.sub, { textAlign: 'center', marginTop: 10 }]}>Connecting…</Text>}
+            <Text style={[s.sub, { textAlign: 'center', marginTop: 18, lineHeight: 19, fontSize: 12 }]}>
+              Online play stores your display name, chat messages and game state on a Firebase server until the host closes the lobby. Be respectful: harassment is not allowed, and you can report or block any player.
+            </Text>
+          </>
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+// the secret card on a player's own phone (hidden until tapped, so nobody can peek by accident)
+function OnlineCard({ mine, name }) {
+  const [shown, setShown] = useState(false);
+  useEffect(() => { setShown(false); }, [mine.round]);
+  if (!shown) {
+    return (
+      <View style={{ alignItems: 'center', width: '100%' }}>
+        <Bob><ImpImg kind="genuine" size={110} /></Bob>
+        <Text style={[s.sub, { textAlign: 'center', marginVertical: 14 }]}>{name}, your secret card is ready.{'\n'}Make sure nobody is looking at your screen.</Text>
+        <Btn title="Show my card" onPress={() => setShown(true)} style={s.wide} />
+      </View>
+    );
+  }
+  return (
+    <View style={{ alignItems: 'center', width: '100%' }}>
+      <Text style={[s.rowText, { fontWeight: '400' }]}>{name}, you are</Text>
+      <View style={{ width: 170, height: 150, alignItems: 'center', justifyContent: 'center' }}>
+        <Glow color={mine.impostor ? '#ff4d5e' : '#3ddc97'} size={210} />
+        <Burst emoji={mine.impostor ? '🔥' : '✨'} />
+        <FlipIn delay={100}><ImpImg kind={mine.impostor ? 'impostor' : 'genuine'} size={150} /></FlipIn>
+      </View>
+      {mine.impostor ? (
+        <>
+          <Text style={[s.title, { fontSize: 36, marginTop: 10, color: '#ff6b7a' }]}>IMPOSTOR</Text>
+          <Text style={[s.rowText, { fontWeight: '400', textAlign: 'center', marginTop: 10 }]}>You don't know the word. Blend in!</Text>
+          {!!mine.category && <Text style={[s.rowText, { textAlign: 'center', color: '#ffd66b', marginTop: 10 }]}>Category: {mine.category}</Text>}
+          {(mine.hints || []).length > 0 && (
+            <View style={{ width: '100%', marginTop: 12 }}>
+              <Text style={[s.sub, { textAlign: 'center', marginBottom: 6 }]}>Your hints about the word</Text>
+              {mine.hints.map((h, k) => (
+                <View key={k} style={[s.row, { justifyContent: 'center', backgroundColor: '#2b2250', marginBottom: 8 }]}><Text style={[s.rowText, { color: '#ffd66b', textAlign: 'center' }]}>{h}</Text></View>
+              ))}
+            </View>
+          )}
+          {(mine.mates || []).length > 0 && <Text style={[s.rowText, { textAlign: 'center', marginTop: 10 }]}>Other impostors: {mine.mates.join(', ')}</Text>}
+        </>
+      ) : (
+        <>
+          <Text style={[s.title, { fontSize: 34, marginTop: 10, color: '#6ee7a8' }]}>Legitimate</Text>
+          <Text style={[s.sub, { marginTop: 12 }]}>The secret word is</Text>
+          <Text style={[s.title, { fontSize: 38, marginTop: 4, textAlign: 'center' }]}>{mine.word}</Text>
+          <Text style={[s.rowText, { color: '#ffd66b', marginTop: 10 }]}>Category: {mine.category}</Text>
+        </>
+      )}
+      <Btn title="Hide my card" kind="ghost" onPress={() => setShown(false)} style={{ marginTop: 18, alignSelf: 'stretch' }} />
+    </View>
+  );
+}
+
+function LobbyRoom({ lobby, onExit }) {
+  useKeepAwake();
+  const code = lobby.code;
+  const [snap, setSnap] = useState(null);
+  const [offline, setOffline] = useState(false);
+  const [gone, setGone] = useState(null);           // 'closed' | 'removed'
+  const [tab, setTab] = useState('game');            // game | chat | whisper
+  const [peer, setPeer] = useState(null);            // uid of the open whisper
+  const [chat, setChat] = useState([]);
+  const [inbox, setInbox] = useState([]);
+  const [seenChat, setSeenChat] = useState('');
+  const [seenInbox, setSeenInbox] = useState({});    // peer uid -> last message id that was read
+  const [blocked, setBlocked] = useState({});
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [, setClock] = useState(0);
+  const seenWords = useRef(new Set());
+  const tabRef = useRef('game');
+  const scroller = useRef(null);
+  tabRef.current = tab;
+
+  useEffect(() => { AsyncStorage.getItem(BLOCK_KEY).then((v) => { if (v) setBlocked(JSON.parse(v)); }).catch(() => {}); }, []);
+  useEffect(() => {
+    let stop = false; let timer = null; let n = 0; let fails = 0; let running = false;
+    const run = async () => {
+      if (stop || running) return;
+      running = true;
+      try {
+        const sn = await lobbyApi.snapshot(code);
+        if (stop) return;
+        if (!sn.meta) { setGone('closed'); return; }
+        if (!sn.players.some((p) => p.uid === sn.me)) { setGone('removed'); return; }
+        setSnap(sn); fails = 0; setOffline(false);
+        if (n % 4 === 0) lobbyApi.heartbeat(code).catch(() => {});
+        if (n % 2 === 0 || tabRef.current !== 'game') {
+          const [c, i] = await Promise.all([lobbyApi.getChat(code), lobbyApi.getInbox(code)]);
+          if (!stop) { setChat(c); setInbox(i); }
+        }
+      } catch (e) { fails++; if (fails >= 2) setOffline(true); }
+      running = false;
+      n++;
+      if (!stop) timer = setTimeout(run, 2000);
+    };
+    run();
+    const sub = AppState.addEventListener('change', (st) => { if (st === 'active' && !stop) { clearTimeout(timer); run(); } });
+    const tick = setInterval(() => setClock((c) => c + 1), 1000);
+    return () => { stop = true; clearTimeout(timer); clearInterval(tick); sub.remove(); };
+  }, [code]);
+  useEffect(() => {
+    if (!gone) return;
+    Alert.alert(gone === 'closed' ? 'Lobby closed' : 'Removed', gone === 'closed' ? 'The host closed the lobby.' : 'The host removed you from the lobby.', [{ text: 'OK', onPress: onExit }], { cancelable: false });
+  }, [gone]);
+  const awarded = useRef('');
+  useEffect(() => {   // when a round is revealed, every phone adds its own rating points once
+    if (!snap) return;
+    const m = snap.meta;
+    if (m.state === 'revealed' && m.result && m.result.gains && m.result.gains[snap.me]) {
+      const key = `${code}:${m.round}`;
+      if (awarded.current === key) return;
+      awarded.current = key;
+      lobbyApi.award(code, m.round, m.result.gains[snap.me]).catch(() => { awarded.current = ''; });
+    }
+  }, [snap]);
+  useEffect(() => { if (tab === 'chat') setSeenChat(lastId(chat)); }, [tab, chat]);
+  useEffect(() => { if (tab === 'whisper' && peer) setSeenInbox((m) => ({ ...m, [peer]: lastId(inbox.filter((x) => x.from === peer || x.to === peer)) })); }, [tab, peer, inbox]);
+
+  if (!snap) return (<View style={{ flex: 1 }}><Header title={`Lobby ${code}`} onBack={onExit} /><View style={s.center}><Text style={s.sub}>{gone ? '' : 'Connecting…'}</Text></View></View>);
+
+  const { meta, players, me } = snap;
+  const isHost = meta.hostUid === me;
+  const myName = (players.find((p) => p.uid === me) || {}).name || lobby.name;
+  const st = meta.state;
+  const settings = { ...DEFAULT_LOBBY(), ...(meta.settings || {}) };
+  const mine = snap.mine && snap.mine.round === meta.round ? snap.mine : null;
+  const nowS = lobbyApi.serverNow();
+  const online = (p) => !p.seen || nowS - p.seen < 30000;
+  const wrap = (fn) => async () => { setBusy(true); try { await fn(); } catch (e) { Alert.alert('Something went wrong', String((e && e.message) || e)); } setBusy(false); };
+
+  const updateSettings = (patch) => {
+    const next = { ...settings, ...patch };
+    setSnap({ ...snap, meta: { ...meta, settings: next } });
+    lobbyApi.setSettings(code, next).catch(() => {});
+  };
+  const startRound = wrap(async () => {
+    const deal = dealRound({ players: players.map((p) => ({ uid: p.uid, name: p.name })), settings, categories: IMPOSTOR_CATEGORIES, seen: seenWords.current });
+    if (!deal) return Alert.alert('Pick a category', 'Choose at least one category.');
+    await lobbyApi.startRound(code, deal, (meta.round || 0) + 1);
+  });
+  const leave = () => Alert.alert(isHost ? 'Close the lobby?' : 'Leave the lobby?', isHost ? 'Everybody will be disconnected.' : 'You can join again with the code.', [
+    { text: 'Stay', style: 'cancel' },
+    { text: isHost ? 'Close lobby' : 'Leave', style: 'destructive', onPress: async () => { try { await lobbyApi.leave(code, isHost); } catch (e) {} onExit(); } },
+  ]);
+  const kick = (p) => Alert.alert(`Remove ${p.name}?`, 'They will not be able to rejoin this lobby.', [
+    { text: 'Cancel', style: 'cancel' }, { text: 'Remove', style: 'destructive', onPress: () => lobbyApi.kick(code, p.uid).catch(() => {}) },
+  ]);
+
+  // ----- chat helpers
+  const visibleChat = chat.filter((m) => !blocked[m.uid]);
+  const unreadChat = tab === 'chat' ? 0 : visibleChat.filter((m) => m.uid !== me && m.id > seenChat).length;
+  const threadOf = (uid) => inbox.filter((m) => (m.from === uid || m.to === uid) && !blocked[m.from === me ? m.to : m.from]);
+  const unreadFrom = (uid) => threadOf(uid).filter((m) => m.from === uid && m.id > (seenInbox[uid] || '')).length;
+  const unreadWhisper = players.filter((p) => p.uid !== me && !blocked[p.uid]).reduce((a, p) => a + (tab === 'whisper' && peer === p.uid ? 0 : unreadFrom(p.uid)), 0);
+  const block = (uid, name) => { const m = { ...blocked, [uid]: name }; setBlocked(m); AsyncStorage.setItem(BLOCK_KEY, JSON.stringify(m)).catch(() => {}); };
+  const unblock = (uid) => { const m = { ...blocked }; delete m[uid]; setBlocked(m); AsyncStorage.setItem(BLOCK_KEY, JSON.stringify(m)).catch(() => {}); };
+  const msgMenu = (uid, name, text) => {
+    if (uid === me) return;
+    Alert.alert(name, 'What do you want to do?', [
+      { text: 'Report message', onPress: () => lobbyApi.report(code, { uid, name }, text, 'message').then(() => Alert.alert('Reported', 'Thank you. The host can also remove this player.')).catch(() => Alert.alert('Could not send the report')) },
+      { text: `Block ${name}`, style: 'destructive', onPress: () => block(uid, name) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+  const send = async () => {
+    const text = draft.trim();
+    if (!text) return;
+    setDraft('');
+    try {
+      if (tab === 'chat') { await lobbyApi.sendChat(code, myName, text); setChat(await lobbyApi.getChat(code)); }
+      else if (peer) { await lobbyApi.sendWhisper(code, peer, myName, text); setInbox(await lobbyApi.getInbox(code)); }
+    } catch (e) { setDraft(text); Alert.alert('Could not send', String((e && e.message) || e)); }
+  };
+  const bubbles = (list, whisper) => (
+    <ScrollView ref={scroller} style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }} onContentSizeChange={() => scroller.current && scroller.current.scrollToEnd({ animated: false })}>
+      {list.length === 0 && <Text style={[s.sub, { textAlign: 'center', marginTop: 30 }]}>{whisper ? 'Only you two can read this. Say something!' : 'No messages yet. Say hi 👋'}</Text>}
+      {list.map((m) => {
+        const mineMsg = (whisper ? m.from : m.uid) === me;
+        return (
+          <TouchableOpacity key={m.id} activeOpacity={0.8} onLongPress={() => msgMenu(whisper ? m.from : m.uid, m.name, m.text)}
+            style={{ alignSelf: mineMsg ? 'flex-end' : 'flex-start', maxWidth: '82%', marginBottom: 8, backgroundColor: mineMsg ? '#3a4a9a' : '#25284a', borderRadius: 14, paddingVertical: 8, paddingHorizontal: 12 }}>
+            {!mineMsg && <Text style={{ color: '#8ab4ff', fontSize: 12, fontWeight: '700', marginBottom: 2 }}>{m.name}</Text>}
+            <Text style={{ color: '#fff', fontSize: 15 }}>{m.text}</Text>
+          </TouchableOpacity>
+        );
+      })}
+      <Text style={[s.sub, { textAlign: 'center', fontSize: 11, marginTop: 6 }]}>Long-press another player's message to report or block them.</Text>
+    </ScrollView>
+  );
+  const composer = (
+    <View style={{ flexDirection: 'row', gap: 8, padding: 10, borderTopWidth: 1, borderTopColor: '#2d3160' }}>
+      <TextInput style={[s.input, { flex: 1, marginBottom: 0 }]} placeholder="Message…" placeholderTextColor="#777" maxLength={300} value={draft} onChangeText={setDraft} onSubmitEditing={send} returnKeyType="send" />
+      <Btn title="Send" sfx="none" onPress={send} style={{ paddingHorizontal: 18 }} />
+    </View>
+  );
+
+  const gameTab = (
+    <ScrollView contentContainerStyle={{ padding: 16 }}>
+      {st === 'lobby' && (
+        <>
+          <View style={[s.row, { flexDirection: 'column', alignItems: 'center', paddingVertical: 14 }]}>
+            <Text style={s.sub}>Lobby code</Text>
+            <Text style={{ color: '#fff', fontSize: 44, fontWeight: '800', letterSpacing: 8 }}>{code}</Text>
+            <TouchableOpacity onPress={() => Share.share({ message: `Join my Impostor game in Anaxios! Open Lobby Mode and enter the code: ${code}` }).catch(() => {})}><Text style={s.link}>Share the code</Text></TouchableOpacity>
+          </View>
+          <Text style={[s.label, { marginLeft: 4 }]}>Players ({players.length}/{MAX_PLAYERS})</Text>
+          {players.map((p) => (
+            <View key={p.uid} style={[s.row, !online(p) && { opacity: 0.5 }]}>
+              <Avatar fallback={p.name[0]?.toUpperCase()} />
+              <Text style={[s.rowText, { flex: 1 }]}>{p.name}{p.uid === me ? ' (you)' : ''}{p.uid === meta.hostUid ? ' 👑' : ''}{!online(p) ? ' · offline' : ''}  ⭐{p.rating || 0}</Text>
+              {isHost && p.uid !== me && <TouchableOpacity onPress={() => kick(p)}><Text style={{ color: '#ff8a8a', fontWeight: '700' }}>Remove</Text></TouchableOpacity>}
+            </View>
+          ))}
+          {isHost ? (
+            <>
+              <Text style={[s.label, { marginLeft: 4, marginTop: 14 }]}>Game: Impostor</Text>
+              <StepRow label="Impostors" value={Math.min(settings.count, Math.max(1, players.length))} min={1} max={Math.max(1, players.length)} onChange={(v) => updateSettings({ count: v })} />
+              <StepRow label="Hints per impostor" value={settings.hints} min={0} max={5} onChange={(v) => updateSettings({ hints: v })} />
+              <StepRow label="Discussion timer (minutes)" value={settings.mins} min={1} max={15} onChange={(v) => updateSettings({ mins: v })} />
+              <SwitchRow title="Impostors see the category" value={settings.seeCat} onChange={(v) => updateSettings({ seeCat: v })} />
+              <SwitchRow title="Impostors know each other" value={settings.seeMates} onChange={(v) => updateSettings({ seeMates: v })} />
+              <Text style={s.label}>Categories</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                {IMPOSTOR_CATEGORIES.map((c) => (
+                  <TouchableOpacity key={c.id} onPress={() => updateSettings({ cats: { ...settings.cats, [c.id]: !settings.cats[c.id] } })} style={[s.chip, { flex: 0, paddingVertical: 8, paddingHorizontal: 12 }, settings.cats[c.id] && s.chipTown]}>
+                    <Text style={s.btnText}>{c.emoji} {c.name}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {players.length < 3 && <Text style={[s.sub, { textAlign: 'center', color: '#ffcf70', marginBottom: 8 }]}>You need at least 3 players to start.</Text>}
+              <Btn title="Start the round" onPress={startRound} disabled={busy || players.length < 3} />
+            </>
+          ) : (
+            <View style={[s.row, { flexDirection: 'column', alignItems: 'flex-start', marginTop: 12 }]}>
+              <Text style={s.rowText}>Waiting for the host to start…</Text>
+              <Text style={s.sub}>{settings.count} impostor{settings.count === 1 ? '' : 's'} · {settings.hints} hint{settings.hints === 1 ? '' : 's'} · {settings.mins} min timer</Text>
+            </View>
+          )}
+        </>
+      )}
+      {st === 'playing' && (() => {
+        const info = meta.info || {};
+        const total = ((info.mins || 3) * 60) + (info.extra || 0);
+        const left = Math.max(0, Math.round(total - (nowS - (info.startedAt || nowS)) / 1000));
+        return (
+          <View style={{ alignItems: 'center' }}>
+            {mine ? <OnlineCard mine={mine} name={myName} /> : <Text style={[s.sub, { textAlign: 'center', marginVertical: 20 }]}>Getting your card…</Text>}
+            <View style={{ height: 22 }} />
+            <Text style={[s.title, { fontSize: 22, textAlign: 'center' }]}>{info.first} starts!</Text>
+            <Text style={{ fontSize: 50, color: left === 0 ? '#ff6b7a' : '#fff', fontWeight: '800', fontVariant: ['tabular-nums'] }}>{mmss(left)}</Text>
+            <Text style={s.sub}>{left === 0 ? "Time's up — vote!" : 'Discussion time'}</Text>
+            <Direction clockwise={!!info.clockwise} />
+            {isHost && (
+              <View style={{ width: '100%', marginTop: 18 }}>
+                <Btn title="+1 min" kind="ghost" sfx="none" onPress={() => lobbyApi.addMinute(code, (info.extra || 0) + 60).catch(() => {})} style={{ marginBottom: 10 }} />
+                <Text style={[s.sub, { textAlign: 'center', marginBottom: 6 }]}>After the vote, reveal who won (this decides the rating points):</Text>
+                <Btn title="Reveal — the impostors were caught" onPress={wrap(() => lobbyApi.reveal(code, 'town'))} disabled={busy} style={{ marginBottom: 10 }} />
+                <Btn title="Reveal — the impostors got away" kind="ghost" onPress={wrap(() => lobbyApi.reveal(code, 'impostors'))} disabled={busy} style={{ marginBottom: 10 }} />
+                <Btn title="Cancel round" kind="ghost" sfx="deny" onPress={wrap(() => lobbyApi.backToLobby(code))} disabled={busy} />
+              </View>
+            )}
+          </View>
+        );
+      })()}
+      {st === 'revealed' && meta.result && (
+        <View style={{ alignItems: 'center' }}>
+          <Text style={s.sub}>The secret word was</Text>
+          <Text style={[s.title, { fontSize: 40, color: '#6ee7a8', marginVertical: 6, textAlign: 'center' }]}>{meta.result.word}</Text>
+          <Text style={[s.sub, { marginBottom: 6 }]}>Category: {meta.result.category}</Text>
+          {!!meta.result.winner && <Text style={[s.rowText, { marginBottom: 12, color: '#ffd66b' }]}>{meta.result.winner === 'town' ? '🎉 The impostors were caught!' : '🐺 The impostors got away!'}</Text>}
+          {players.map((p) => {
+            const imp = (meta.result.impostors || []).includes(p.name);
+            const g = meta.result.gains && meta.result.gains[p.uid];
+            return (
+              <View key={p.uid} style={[s.row, { width: '100%' }, imp && { borderColor: '#ff6b7a', backgroundColor: '#3a1820' }]}>
+                <Avatar fallback={p.name[0]?.toUpperCase()} />
+                <Text style={[s.rowText, { flex: 1 }]}>{p.name}</Text>
+                <ImpImg kind={imp ? 'impostor' : 'genuine'} size={36} />
+                <View style={{ alignItems: 'flex-end' }}>
+                  <Text style={[s.rowText, { color: imp ? '#ff6b7a' : '#6ee7a8' }]}>{imp ? 'Impostor' : 'Legitimate'}</Text>
+                  {!!g && <Text style={[s.sub, { color: g.won ? '#ffd66b' : '#a9acc9' }]}>{g.won ? `+${g.pts} ⭐` : '+0'}</Text>}
+                </View>
+              </View>
+            );
+          })}
+          {isHost ? (
+            <View style={{ width: '100%', marginTop: 14 }}>
+              <Btn title="Play again (new word)" onPress={startRound} disabled={busy} style={{ marginBottom: 10 }} />
+              <Btn title="Back to the lobby" kind="ghost" sfx="deny" onPress={wrap(() => lobbyApi.backToLobby(code))} disabled={busy} />
+            </View>
+          ) : <Text style={[s.sub, { marginTop: 14 }]}>Waiting for the host…</Text>}
+        </View>
+      )}
+    </ScrollView>
+  );
+
+  const others = players.filter((p) => p.uid !== me && !blocked[p.uid]);
+  const peerP = players.find((p) => p.uid === peer);
+  const whisperTab = peer && peerP ? (
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, gap: 10 }}>
+        <TouchableOpacity onPress={() => setPeer(null)}><Text style={s.link}>‹ All</Text></TouchableOpacity>
+        <Text style={[s.rowText, { flex: 1 }]}>🤫 {peerP.name}</Text>
+        <TouchableOpacity onPress={() => Alert.alert(`Block ${peerP.name}?`, 'You will no longer see their messages.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Block', style: 'destructive', onPress: () => { block(peerP.uid, peerP.name); setPeer(null); } }])}><Text style={{ color: '#ff8a8a', fontWeight: '700' }}>Block</Text></TouchableOpacity>
+      </View>
+      {bubbles(threadOf(peer), true)}
+      {composer}
+    </KeyboardAvoidingView>
+  ) : (
+    <ScrollView contentContainerStyle={{ padding: 16 }}>
+      <Text style={[s.sub, { textAlign: 'center', marginBottom: 10 }]}>Whisper privately — only you and that player can read it.</Text>
+      {others.length === 0 && <Text style={[s.sub, { textAlign: 'center' }]}>Nobody else is here yet.</Text>}
+      {others.map((p) => (
+        <TouchableOpacity key={p.uid} style={s.row} onPress={() => setPeer(p.uid)}>
+          <Avatar fallback={p.name[0]?.toUpperCase()} />
+          <Text style={[s.rowText, { flex: 1 }]}>{p.name}</Text>
+          {unreadFrom(p.uid) > 0 && <View style={s.dot}><Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>{unreadFrom(p.uid)}</Text></View>}
+        </TouchableOpacity>
+      ))}
+      {Object.keys(blocked).length > 0 && (
+        <View style={{ marginTop: 16 }}>
+          <Text style={s.label}>Blocked players</Text>
+          {Object.keys(blocked).map((u) => (
+            <View key={u} style={s.row}><Text style={[s.rowText, { flex: 1 }]}>{blocked[u]}</Text><TouchableOpacity onPress={() => unblock(u)}><Text style={s.link}>Unblock</Text></TouchableOpacity></View>
+          ))}
+        </View>
+      )}
+    </ScrollView>
+  );
+
+  const tabBtn = (id, label, badge) => (
+    <TouchableOpacity key={id} onPress={() => { setTab(id); if (id !== 'whisper') setPeer(null); }} style={{ flex: 1, alignItems: 'center', paddingVertical: 12, borderTopWidth: 3, borderTopColor: tab === id ? '#6f78ff' : 'transparent' }}>
+      <Text style={{ color: tab === id ? '#fff' : '#a9acc9', fontWeight: '700' }}>{label}{badge > 0 ? `  (${badge})` : ''}</Text>
+    </TouchableOpacity>
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title={`Lobby ${code}`} onBack={leave} />
+      {offline && <Text style={{ backgroundColor: '#5a1b25', color: '#fff', textAlign: 'center', paddingVertical: 4 }}>Connection lost — reconnecting…</Text>}
+      <View style={{ flex: 1 }}>
+        {tab === 'game' && gameTab}
+        {tab === 'chat' && (
+          <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>{bubbles(visibleChat, false)}{composer}</KeyboardAvoidingView>
+        )}
+        {tab === 'whisper' && whisperTab}
+      </View>
+      <View style={{ flexDirection: 'row', backgroundColor: '#1b1e3b' }}>
+        {tabBtn('game', '🎮 Game', 0)}{tabBtn('chat', '💬 Chat', unreadChat)}{tabBtn('whisper', '🤫 Whisper', unreadWhisper)}
       </View>
     </View>
   );
@@ -2744,6 +3223,7 @@ const s = StyleSheet.create({
   stepText: { color: '#fff', fontSize: 20, fontWeight: '700' },
   modalWrap: { flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'flex-end' },
   modal: { backgroundColor: '#1a1d38', padding: 20, borderTopLeftRadius: 22, borderTopRightRadius: 22, maxHeight: '90%' },
+  dot: { minWidth: 22, height: 22, borderRadius: 11, backgroundColor: '#d63a4a', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
   input: { backgroundColor: '#262a4d', color: '#fff', borderRadius: 10, padding: 12, fontSize: 16, marginVertical: 8 },
   chip: { flex: 1, backgroundColor: '#262a4d', padding: 12, borderRadius: 10, alignItems: 'center' },
   chipTown: { backgroundColor: '#1f6b4a' },

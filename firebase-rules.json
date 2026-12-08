@@ -1,0 +1,62 @@
+{
+  "rules": {
+    "lobbies": {
+      "$code": {
+        ".write": "auth != null && data.child('meta/hostUid').val() === auth.uid",
+        "meta": {
+          ".read": "auth != null",
+          ".write": "auth != null && !data.exists() && newData.child('hostUid').val() === auth.uid"
+        },
+        "players": {
+          ".read": "auth != null && data.child(auth.uid).exists()",
+          "$uid": {
+            ".write": "auth != null && $uid === auth.uid && root.child('lobbies/' + $code + '/meta/hostUid').exists() && !root.child('lobbies/' + $code + '/meta/kicked/' + auth.uid).exists()"
+          }
+        },
+        "private": {
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid"
+          }
+        },
+        "hostSecret": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid"
+        },
+        "chat": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()",
+          "$id": {
+            ".write": "auth != null && !data.exists() && newData.child('uid').val() === auth.uid && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+          }
+        },
+        "inbox": {
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid",
+            "$id": {
+              ".write": "auth != null && !data.exists() && newData.child('from').val() === auth.uid && (newData.child('to').val() === $uid || newData.child('from').val() === $uid) && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+            }
+          }
+        },
+        "reports": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid",
+          "$id": {
+            ".write": "auth != null && !data.exists() && newData.child('by').val() === auth.uid"
+          }
+        }
+      }
+    },
+    "reportsAll": {
+      ".read": false,
+      "$id": {
+        ".write": "auth != null && !data.exists() && newData.child('by').val() === auth.uid"
+      }
+    },
+    "profiles": {
+      ".read": "auth != null",
+      ".indexOn": [
+        "rating"
+      ],
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid && (!newData.exists() || (newData.child('rating').val() >= (data.child('rating').exists() ? data.child('rating').val() : 0) && newData.child('rating').val() <= (data.child('rating').exists() ? data.child('rating').val() : 0) + 50))"
+      }
+    }
+  }
+}

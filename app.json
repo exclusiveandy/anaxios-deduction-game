@@ -1,28 +1,50 @@
 {
   "expo": {
-    "name": "Anaxios - Moderator",
-    "slug": "anaxios-moderator",
-    "version": "1.1.0",
+    "name": "Anaxios - Deduction Game",
+    "slug": "anaxios-deduction-game",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
     "plugins": [
-      ["expo-image-picker", { "photosPermission": "Allow Anaxios to access your photos to set player and role pictures." }],
-      ["expo-audio", { "microphonePermission": "Allow Anaxios to use the microphone for the Reverse game." }]
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Anaxios to access your photos to set player and role pictures."
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow Anaxios to use the microphone for the Reverse game."
+        }
+      ],
+      "@react-native-google-signin/google-signin"
     ],
     "android": {
-      "package": "com.yourname.anaxiosmoderator",
-      "versionCode": 2,
-      "permissions": ["RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS"],
+      "package": "com.andrywinx.anaxios",
+      "versionCode": 3,
+      "googleServicesFile": "./google-services.json",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+      ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#14162b"
       }
     },
     "ios": {
-      "bundleIdentifier": "com.yourname.anaxiosmoderator",
+      "bundleIdentifier": "com.andrywinx.anaxios",
       "supportsTablet": true,
-      "buildNumber": "2"
+      "buildNumber": "3"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "b6847b6e-a4fd-436d-b740-6f3c6ccfec3a"
+      }
     }
   }
 }

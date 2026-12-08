@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "749591433259",
+    "firebase_url": "https://anaxios-deduction-game-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "anaxios-deduction-game",
+    "storage_bucket": "anaxios-deduction-game.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:749591433259:android:fa6b76d506fa4ae8ad9a6e",
+        "android_client_info": {
+          "package_name": "com.andrywinx.anaxios"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "749591433259-id97ksir9jvu8hepf0dpgentb740i9l6.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.andrywinx.anaxios",
+            "certificate_hash": "c8d7b4e167a5a584c8e3d50011fb22f49ed308c5"
+          }
+        },
+        {
+          "client_id": "749591433259-pudc2a3dj504b87p473hnm45thm2t1t5.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDMi4RkMTfWTGNPL78O22uAjhbT03ZEzkU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "749591433259-pudc2a3dj504b87p473hnm45thm2t1t5.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

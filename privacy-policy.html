@@ -31,11 +31,13 @@
 <main>
 
 <h1>Privacy Policy</h1>
-<p class="muted"><strong>App:</strong> Anaxios - Moderator (the “App”) &nbsp;·&nbsp; <strong>Last updated:</strong> December 5, 2026</p>
+<p class="muted"><strong>App:</strong> Anaxios - Moderator (the “App”) &nbsp;·&nbsp; <strong>Last updated:</strong> December 8, 2026</p>
 
 <div class="summary">
-  <strong>In short:</strong> the App works entirely on your device. It has no accounts, no ads, no analytics and no
-  server. We do not collect your personal data, and we do not share, sell or transmit it to anyone.
+  <strong>In short:</strong> the App has no accounts, no ads and no analytics. All the single-device games work entirely on
+  your device and send nothing anywhere. The optional <strong>Lobby Mode (online play)</strong> sends the display name you type,
+  your chat messages and the game state to a Firebase server so other players in the same lobby can see them. We do not sell
+  your data and do not use it for advertising.
 </div>
 
 <p>
@@ -45,8 +47,9 @@
 </p>
 
 <h2>1. Information we collect</h2>
-<p><strong>We do not collect any personal information.</strong> We do not operate a server or a database for this App,
-and the App does not send any information from your device to us or to anyone else.</p>
+<p><strong>In the single-device games (Werewolf moderator, Impostor with one phone, Reverse, Players Library) we do not collect any
+personal information.</strong> Nothing is sent from your device to us or to anyone else. Information handled only when you use
+Lobby Mode is described in section 1A.</p>
 <p>The App does let you type or choose some content so the game can work. This content is created by you and is stored
 <strong>only on your own device</strong>:</p>
 <table>
@@ -60,6 +63,33 @@ and the App does not send any information from your device to us or to anyone el
 </table>
 <p>The names you enter may be the names of real people (for example your friends). Because this information never leaves
 your device, we cannot see it.</p>
+
+<h2>1A. Lobby Mode (online play, optional)</h2>
+<p>Lobby Mode lets several people play on their own phones. It only runs when you open Lobby Mode and create or join a lobby.
+While you are in a lobby, the following is sent to and stored on a Firebase Realtime Database (a service of Google) that we
+configure for the App:</p>
+<table>
+  <tr><th>Data</th><th>Why it is used</th><th>How long it is kept</th></tr>
+  <tr><td>The display name you type (it does not need to be your real name)</td><td>To show who is in the lobby</td><td>Until the host closes the lobby or you leave</td></tr>
+  <tr><td>An anonymous random user ID created by Firebase Authentication (no e-mail, phone number or password)</td><td>To tell players apart and keep each player's secret card private</td><td>Kept on your phone; the anonymous ID may remain in Firebase until the App owner deletes it</td></tr>
+  <tr><td>Lobby chat messages and private whispers</td><td>To let players talk during the game</td><td>Deleted when the host closes the lobby</td></tr>
+  <tr><td>Game state (lobby code, settings, each player's secret role and word, results)</td><td>To run the game on several phones</td><td>Deleted when the host closes the lobby</td></tr>
+  <tr><td>Your online profile: display name, rating points, number of games and wins</td><td>To show ratings in lobbies and a public leaderboard</td><td>Until you delete your account in the App</td></tr>
+  <tr><td>If you choose “Sign in with Google”: your Google account e-mail address and name, handled by Firebase Authentication</td><td>To link your rating to your account so it works on any phone</td><td>Until you delete your account in the App</td></tr>
+  <tr><td>Reports you send about a message (the message text, the reported player's ID and name, your ID)</td><td>To review abuse and keep the App safe</td><td>Kept until reviewed, then deleted</td></tr>
+</table>
+<p>Other players in the same lobby can see your display name and the chat messages you send in the lobby chat. A private whisper
+can be read only by you and the person you sent it to. You can block a player (this hides their messages on your phone) or report
+a message. The host can remove a player from a lobby. Do not share personal or sensitive information in chat.</p>
+<p>Your display name and rating are visible to other users of Lobby Mode, including on the leaderboard. Your e-mail address is
+used only for sign-in and is not shown to other players. Signing in with Google is optional; without it you play as an anonymous guest.</p>
+<p><strong>Deleting your account:</strong> open Lobby Mode and tap “Delete my account”. This permanently deletes your profile, rating
+and sign-in account from our Firebase project. You can also ask us to delete it by e-mail using the contact details below.</p>
+<p>Firebase acts as our service provider and processes this data on our behalf under
+<a href="https://firebase.google.com/support/privacy">Google's Firebase privacy terms</a>. We do not sell this data, use it for
+advertising, or combine it with other data.</p>
+<p>To ask for your data to be deleted, contact us with the lobby code or your display name and the approximate time you played.
+Because the lobby is deleted by the host and the ID is anonymous, we may not be able to identify an individual's data afterwards.</p>
 
 <h2>2. Device permissions</h2>
 <ul>
@@ -78,13 +108,15 @@ advertising identifier.</p>
 only by the App itself to run the games you start.</p>
 
 <h2>4. Sharing of information</h2>
-<p>We do <strong>not</strong> share, sell, rent or disclose any user data to third parties. The App does not contain
-advertising, analytics, crash-reporting or social-media software development kits (SDKs) that collect data.</p>
+<p>We do <strong>not</strong> sell, rent or disclose any user data to third parties. The App does not contain
+advertising, analytics, crash-reporting or social-media software development kits (SDKs) that collect data. The only service
+that receives data is Firebase, and only when you use Lobby Mode (see section 1A).</p>
 <p>Standard app-store services (such as Google Play) may collect information about app downloads and installation
 under their own privacy policies. We do not control that and receive no personal data from it.</p>
 
 <h2>5. Data storage, retention and deletion</h2>
-<p>All App data stays on your device. You can remove it at any time by:</p>
+<p>Data from the single-device games stays on your device. Lobby Mode data is stored online until the host closes the lobby.
+You can remove data on your device at any time by:</p>
 <ul>
   <li>deleting individual players, roles or custom words inside the App, or</li>
   <li>clearing the App’s storage in your device settings, or uninstalling the App, which removes all of its data.</li>
@@ -92,17 +124,18 @@ under their own privacy policies. We do not control that and receive no personal
 <p>Since we hold no copy of your data, we cannot recover it for you if it is deleted.</p>
 
 <h2>6. Data security</h2>
-<p>Your data is protected by the security features of your device and operating system. Because the App does not transmit
-data over the internet, there is no data in transit for us to protect. Please keep your device secure and up to date.</p>
+<p>Your data on your device is protected by the security features of your device and operating system. Lobby Mode traffic is
+sent over encrypted HTTPS connections to Firebase, and database rules restrict each player to reading only their own secret
+card and their own whispers. No system is perfectly secure, so please do not put sensitive information in chat.</p>
 
 <h2>7. Children’s privacy</h2>
-<p>The App is a general-audience game helper and is not directed at children under 13. We do not knowingly collect
-personal information from anyone, including children. If you are a parent or guardian and have questions, contact us using
+<p>The App is a general-audience game helper and is not directed at children under 13. Lobby Mode includes chat with other
+players and is intended for users aged 13 and over. We do not knowingly collect personal information from children. If you are a parent or guardian and have questions, contact us using
 the details below.</p>
 
 <h2>8. International users</h2>
-<p>Because no personal data is collected or transferred by us, the App behaves the same everywhere and no cross-border
-transfer of your data takes place.</p>
+<p>The single-device games transfer no data. If you use Lobby Mode, your data is processed on Google Firebase servers, which
+may be located outside your country.</p>
 
 <h2>9. Changes to this policy</h2>
 <p>We may update this Privacy Policy from time to time, for example if the App adds new features. The latest version will
