@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, FlatList, Image, ImageBackground, Modal, Switch, KeyboardAvoidingView, useWindowDimensions,
-  StyleSheet, SafeAreaView, ScrollView, Alert, Platform, AppState, Animated, Easing, Pressable, Share, StatusBar as RNStatusBar,
+  StyleSheet, SafeAreaView, ScrollView, Alert, Platform, AppState, Animated, Easing, Pressable, Share, StatusBar as RNStatusBar, BackHandler, ToastAndroid, PanResponder,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -10,6 +10,8 @@ import * as ImagePicker from 'expo-image-picker';
 import { useKeepAwake } from 'expo-keep-awake';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import * as ExpoAudio from 'expo-audio';   // recording (Reverse game)
+import { File, Directory, Paths } from 'expo-file-system';   // recording library (Reverse game)
+import * as Sharing from 'expo-sharing';   // share a recording (Reverse game)
 import { WebView } from 'react-native-webview';   // reverses + plays the recordings (Reverse game)
 import { IMPOSTOR_CATEGORIES } from './impostorWords';
 import { createLobbyApi, dealRound, cleanCode, cleanName, MAX_PLAYERS } from './lobbyApi';
@@ -624,6 +626,10 @@ function AppInner() {
   const [lobby, setLobby] = useState(null);   // Lobby mode: { code, name }
   const [lobbyGame, setLobbyGame] = useState('impostor');   // which game the lobby screen creates: 'werewolf' | 'impostor'
   const [rev, setRev] = useState({ cats: {}, level: 'easy', word: null, category: null });   // Reverse game
+  const [revSet, changeRevSet] = useRevSettings();
+  const revLib = useRevLib();
+  const lastBack = useRef(0);
+  const [lbFrom, setLbFrom] = useState('home');
   const seenRev = useRef(new Set());
   const [snapInit, setSnapInit] = useState(null);   // saved Werewolf-game state to restore after the app was closed / the phone slept
   const snapGetter = useRef(null);
@@ -836,25 +842,29 @@ function AppInner() {
   };
   const startImpostor = () => { const d = dealImpostor(); if (d) { setImp({ ...imp, deal: d }); setScreen('imp-reveal'); } };
 
-  const revLevel = rev.level || 'easy';
-  const revCats = REVERSE_CATEGORIES.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji, words: reverseWordsFor(c, revLevel) }));
-  const revLevelPicker = (
-    <View style={{ marginBottom: 12 }}>
-      <Text style={[s.label, { marginLeft: 4 }]}>Difficulty</Text>
-      <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
-        {REVERSE_LEVELS.map((l) => (
-          <TouchableOpacity key={l.id} onPress={() => setRev({ ...rev, level: l.id })} style={[s.chip, revLevel === l.id && s.chipTown]}>
-            <Text style={s.btnText}>{l.emoji} {l.label}</Text>
-          </TouchableOpacity>
-        ))}
-      </View>
-      <Text style={[s.sub, { marginLeft: 4, marginTop: 6 }]}>{REVERSE_LEVELS.find((l) => l.id === revLevel).note}</Text>
-    </View>
-  );
+  const revCats = REVERSE_CATEGORIES.map((c) => ({ id: c.id, name: c.name, emoji: c.emoji, words: reverseWordsFor(c, 'mixed') }));
+
+  // Android back button / swipe-back: go one screen back instead of closing the app
+  const BACKS = { library: 'home', roles: 'home', guide: 'home', account: 'home', 'ww-mode': 'home', 'imp-mode': 'home', pick: 'ww-mode', assign: 'pick',
+    'imp-pick': 'imp-mode', 'imp-cat': 'imp-pick', 'imp-setup': 'imp-cat', 'rev-home': 'home', 'rev-cat': 'rev-home', 'rev-level': 'rev-cat', 'rev-lib': 'rev-home', 'rev-set': 'rev-home',
+    'lob-home': lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode', leaderboard: lbFrom };
+  useBack(() => {
+    if (!loaded) return true;
+    if (screen === 'home') {
+      const now = Date.now();
+      if (now - lastBack.current < 2200) return false;          // second swipe: let the system close the app
+      lastBack.current = now;
+      if (Platform.OS === 'android') ToastAndroid.show('Swipe back again to exit', ToastAndroid.SHORT);
+      return true;
+    }
+    if (BACKS[screen]) { setScreen(BACKS[screen]); return true; }
+    if (screen === 'imp-reveal') { setScreen('imp-setup'); return true; }
+    return true;   // game screens ask for confirmation themselves; never close the app by accident
+  });
 
   let body = null;
   if (!loaded) body = <View style={s.center}><Text style={s.sub}>Loading…</Text></View>;
-  else if (screen === 'home') body = <Home go={setScreen} onNew={() => setScreen('ww-mode')} onImpostor={() => setScreen('imp-mode')} onReverse={() => setScreen('rev-cat')} muted={muted} onToggleMute={toggleMute} />;
+  else if (screen === 'home') body = <Home go={(sc) => { if (sc === 'leaderboard') setLbFrom('home'); setScreen(sc); }} onNew={() => setScreen('ww-mode')} onImpostor={() => setScreen('imp-mode')} onReverse={() => setScreen('rev-home')} muted={muted} onToggleMute={toggleMute} />;
   else if (screen === 'library') body = <Library players={players} setPlayers={setPlayers} onBack={() => setScreen('home')} />;
   else if (screen === 'roles') body = <Roles roles={roles} setRoles={setRoles} onBack={() => setScreen('home')} />;
   else if (screen === 'pick') body = (
@@ -912,16 +922,24 @@ function AppInner() {
   else if (screen === 'guide') body = <Guide roles={roles} onBack={() => setScreen('home')} />;
   else if (screen === 'ww-mode') body = <ModeChoice title="Werewolf" accent="#e0952b" blurb="How do you want to play?" modTitle="Moderator mode" modSub="One phone, one moderator. The moderator runs the night and everybody plays around the table." onBack={() => setScreen('home')} onModerator={() => { setSelected({}); setScreen('pick'); }} onLobby={() => { setLobbyGame('werewolf'); setScreen('lob-home'); }} />;
   else if (screen === 'imp-mode') body = <ModeChoice title="Impostor" accent="#b3303f" blurb="How do you want to play?" modTitle="Pass the phone" modSub="One phone is passed around the table. Each player secretly sees their word, or that they are the impostor." onBack={() => setScreen('home')} onModerator={() => { setSelected({}); setScreen('imp-pick'); }} onLobby={() => { setLobbyGame('impostor'); setScreen('lob-home'); }} />;
-  else if (screen === 'account') body = <AccountScreen onBack={() => setScreen('home')} />;
+  else if (screen === 'account') body = <AccountScreen onBack={() => setScreen('home')} onLeaderboard={() => { setLbFrom('account'); setScreen('leaderboard'); }} />;
+  else if (screen === 'leaderboard') body = <LeaderboardScreen onBack={() => setScreen(lbFrom)} />;
   else if (screen === 'lob-home') body = <LobbyHome game={lobbyGame} onBack={() => setScreen(lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode')} onAccount={() => setScreen('account')} onEnter={(l) => { setLobby(l); setScreen('lob-room'); }} />;
   else if (screen === 'lob-room' && lobby) body = <LobbyRoom lobby={lobby} roles={roles} onExit={() => { setLobby(null); setScreen('home'); }} />;
+  else if (screen === 'rev-home') body = <RevMenu count={revLib.clips.length} onBack={() => setScreen('home')} onPlay={() => setScreen('rev-cat')} onLibrary={() => setScreen('rev-lib')} onSettings={() => setScreen('rev-set')} />;
+  else if (screen === 'rev-set') body = <RevSettingsScreen set={revSet} onChange={changeRevSet} onBack={() => setScreen('rev-home')} />;
+  else if (screen === 'rev-lib') body = <RevLibrary clips={revLib.clips} settings={revSet} onSettings={changeRevSet} onAdd={revLib.add} onRename={revLib.rename} onRemove={revLib.remove} onBack={() => setScreen('rev-home')} />;
   else if (screen === 'rev-cat') body = (
-    <ImpCategories title="Reverse Game" hideCustom custom={[]} cats={revCats} header={revLevelPicker} picked={rev.cats} setPicked={(m) => setRev({ ...rev, cats: m })} onSaveCustom={() => {}}
-      onBack={() => setScreen('home')} onNext={startReverse} />
+    <ImpCategories title="Reverse Game" hideCustom custom={[]} cats={revCats} hint="Pick one or more categories. You choose the difficulty next." picked={rev.cats} setPicked={(m) => setRev({ ...rev, cats: m })} onSaveCustom={() => {}}
+      onBack={() => setScreen('rev-home')} onNext={() => setScreen('rev-level')} />
+  );
+  else if (screen === 'rev-level') body = (
+    <RevLevel cats={rev.cats} level={rev.level || 'easy'} onLevel={(l) => setRev({ ...rev, level: l })} onBack={() => setScreen('rev-cat')} onStart={startReverse} />
   );
   else if (screen === 'rev-play' && rev.word) body = (
-    <ReverseGame word={rev.word} category={rev.category} onNewWord={startReverse} onCategory={() => setScreen('rev-cat')}
-      onExit={() => { setRev({ ...rev, word: null }); setScreen('home'); }} />
+    <ReverseGame word={rev.word} category={rev.category} settings={revSet} onSettings={changeRevSet} onSaveClips={revLib.add}
+      onNewWord={startReverse} onCategory={() => setScreen('rev-cat')} onLevel={() => setScreen('rev-level')}
+      onExit={() => { setRev({ ...rev, word: null }); setScreen('rev-home'); }} />
   );
   else if (screen === 'game' && game) body = (
     <Game game={game} setGame={setGame} roles={roles} snap={snapInit}
@@ -977,8 +995,9 @@ function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
           </FadeUp>
           <FadeUp delay={590} dy={30} style={{ alignItems: 'stretch' }}>
             <View style={{ flexDirection: 'row', gap: 10 }}>
-              <View style={{ flex: 1 }}><Btn title="Guide" onPress={() => go('guide')} style={{ backgroundColor: '#6a4fd6' }} /></View>
-              <View style={{ flex: 1 }}><Btn title="👤 Account" onPress={() => go('account')} style={{ backgroundColor: '#3a6fd8' }} /></View>
+              <View style={{ flex: 1 }}><Btn title="Guide" onPress={() => go('guide')} style={{ backgroundColor: '#6a4fd6', paddingHorizontal: 4 }} /></View>
+              <View style={{ flex: 1.4 }}><Btn title="Leaderboard" onPress={() => go('leaderboard')} style={{ backgroundColor: '#b3303f', paddingHorizontal: 4 }} /></View>
+              <View style={{ flex: 1 }}><Btn title="Account" onPress={() => go('account')} style={{ backgroundColor: '#3a6fd8', paddingHorizontal: 4 }} /></View>
             </View>
           </FadeUp>
         </View>
@@ -1299,6 +1318,7 @@ function AssignRoles({ roles, counts, setCounts, total, onBack, onReset, onStart
 
 /* ---------- pass the device: each player checks their own role ---------- */
 function RevealRoles({ game, onCancel, onDone }) {
+  useBack(() => { Alert.alert('Cancel role reveal?', 'Roles will be dealt again next time.', [{ text: 'Keep going', style: 'cancel' }, { text: 'Cancel', style: 'destructive', onPress: onCancel }]); return true; });
   const [i, setI] = useState(0);
   const [stage, setStage] = useState('pass');   // 'pass' -> 'role' -> (next player) ... -> 'ready'
   const total = game.assignments.length;
@@ -1441,7 +1461,7 @@ function CustomEditor({ visible, entries, onSave, onClose }) {
   );
 }
 
-function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext, title = 'Choose Categories', hideCustom = false, cats = null, header = null }) {
+function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext, title = 'Choose Categories', hideCustom = false, cats = null, header = null, hint = 'Pick one or more. The secret word is chosen randomly from them.' }) {
   const { cols, gap, cardW } = useGrid();
   const [editing, setEditing] = useState(false);
   const ready = custom.filter(isCompleteEntry).map((e) => ({ w: e.w.trim(), h: e.h.map((x) => x.trim()) }));
@@ -1453,7 +1473,7 @@ function ImpCategories({ custom, picked, setPicked, onSaveCustom, onBack, onNext
     <View style={{ flex: 1 }}>
       <Header title={title} onBack={onBack}
         right={<TouchableOpacity onPress={() => { const m = {}; if (!allOn) all.forEach((c) => (m[c.id] = true)); setPicked(m); }}><Text style={s.link}>{allOn ? 'None' : 'All'}</Text></TouchableOpacity>} />
-      <Text style={[s.sub, { textAlign: 'center', paddingHorizontal: 16 }]}>Pick one or more. The secret word is chosen randomly from them.</Text>
+      <Text style={[s.sub, { textAlign: 'center', paddingHorizontal: 16 }]}>{hint}</Text>
       <FlatList
         key={cols} numColumns={cols} columnWrapperStyle={{ gap }}
         data={all} keyExtractor={(c) => c.id} contentContainerStyle={{ padding: 16 }}
@@ -1517,6 +1537,7 @@ function ImpSetup({ n, count, setCount, hints, setHints, mins, setMins, seeCat, 
 }
 
 function ImpReveal({ deal, onCancel, onDone }) {
+  useBack(() => { Alert.alert('Cancel?', 'A new word will be picked next time.', [{ text: 'Keep going', style: 'cancel' }, { text: 'Cancel', style: 'destructive', onPress: onCancel }]); return true; });
   const [i, setI] = useState(0);
   const [stage, setStage] = useState('pass');   // 'pass' -> 'card' -> (next player) ... -> 'ready'
   const total = deal.cards.length;
@@ -1599,6 +1620,7 @@ function ImpReveal({ deal, onCancel, onDone }) {
 }
 
 function ImpPlay({ deal, onAgain, onSettings, onExit }) {
+  useBack(() => { Alert.alert('End round?', 'Return to the main menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'End', style: 'destructive', onPress: onExit }]); return true; });
   const [shown, setShown] = useState(false);
   const total = (deal.mins || 3) * 60;
   const [left, setLeft] = useState(total);
@@ -1676,12 +1698,21 @@ const lastId = (l) => (l.length ? l[l.length - 1].id : '');
 
 const DEFAULT_WW = () => ({ counts: null, auto: true, nightSecs: 40, discussSecs: 150, voteSecs: 30, revealRoles: true });
 const TIERS = [
-  { id: 'bronze', name: 'Bronze', min: 0, color: '#c98b52', emoji: '🥉' },
-  { id: 'silver', name: 'Silver', min: 100, color: '#c3c8d6', emoji: '🥈' },
-  { id: 'gold', name: 'Gold', min: 300, color: '#ffd24d', emoji: '🥇' },
-  { id: 'platinum', name: 'Platinum', min: 600, color: '#6fe3d6', emoji: '💠' },
-  { id: 'diamond', name: 'Diamond', min: 1000, color: '#8fb4ff', emoji: '💎' },
+  { id: 'gullible', name: 'Gullible', min: 0, color: '#b58f5e', blurb: 'Easily swayed by lies and crowd panic.', img: require('./assets/ranks/gullible.png') },
+  { id: 'bystander', name: 'Bystander', min: 100, color: '#c9ad82', blurb: 'Watches events unfold without reading the room.', img: require('./assets/ranks/bystander.png') },
+  { id: 'skeptic', name: 'Skeptic', min: 200, color: '#9fb6cc', blurb: 'Starts questioning alibis and spotting contradictions.', img: require('./assets/ranks/skeptic.png') },
+  { id: 'observant', name: 'Observant', min: 300, color: '#8f8cff', blurb: 'Tracks voting patterns and subtle behavioral tells.', img: require('./assets/ranks/observant.png') },
+  { id: 'deceiver', name: 'Deceiver', min: 400, color: '#c48cff', blurb: 'Capable of holding a convincing bluff under pressure.', img: require('./assets/ranks/deceiver.png') },
+  { id: 'schemer', name: 'Schemer', min: 500, color: '#e8a23a', blurb: 'Plants seeds of doubt and sets multi-turn traps.', img: require('./assets/ranks/schemer.png') },
+  { id: 'manipulator', name: 'Manipulator', min: 600, color: '#ff6b6b', blurb: 'Steers town votes and turns allies against each other.', img: require('./assets/ranks/manipulator.png') },
+  { id: 'conspirator', name: 'Conspirator', min: 700, color: '#4fd1a1', blurb: 'Controls the narrative from the shadows.', img: require('./assets/ranks/conspirator.png') },
+  { id: 'mastermind', name: 'Mastermind', min: 800, color: '#6fa8ff', blurb: 'Orchestrates the entire lobby with cold precision.', img: require('./assets/ranks/mastermind.png') },
+  { id: 'oracle', name: 'Oracle', min: 900, color: '#ffd66b', blurb: 'Sees through every lie — or pulls every string.', img: require('./assets/ranks/oracle.png') },
 ];
+const LB_LIMIT = 500;   // how many top players the leaderboard page loads
+const RankBadge = ({ tier, size = 44 }) => (
+  <Image source={tier.img} style={{ width: size, height: size, borderRadius: size * 0.22 }} resizeMode="cover" />
+);
 const tierOf = (rating) => {
   const r = rating || 0;
   let i = 0;
@@ -1716,8 +1747,87 @@ function ModeChoice({ title, accent, blurb, modTitle, modSub, onModerator, onLob
   );
 }
 
+/* ---------- Leaderboard: every player, search, and your own ranking ---------- */
+function LeaderboardScreen({ onBack }) {
+  const [rows, setRows] = useState(null);       // sorted by rating, highest first
+  const [me, setMe] = useState('');
+  const [myProf, setMyProf] = useState(null);
+  const [q, setQ] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const load = async () => {
+    if (!lobbyApi.configured) { setLoading(false); return; }
+    setLoading(true); setErr('');
+    try {
+      const a = await lobbyApi.account(); setMe(a.uid);
+      setMyProf(await lobbyApi.profile().catch(() => null));
+      setRows(await lobbyApi.leaderboard(LB_LIMIT));
+    } catch (e) { setErr(String((e && e.message) || e)); }
+    setLoading(false);
+  };
+  useEffect(() => { load(); }, []);
+  // rank = 1 + how many players have a higher rating (ties share a rank)
+  const ranked = useMemo(() => {
+    const list = rows || [];
+    let rank = 0, prev = null;
+    return list.map((r, i) => { if (r.rating !== prev) { rank = i + 1; prev = r.rating; } return { ...r, rank }; });
+  }, [rows]);
+  const mine = ranked.find((r) => r.uid === me);
+  const myRating = (mine && mine.rating) || (myProf && myProf.rating) || 0;
+  const t = tierOf(myRating);
+  const needle = q.trim().toLowerCase();
+  const shown = needle ? ranked.filter((r) => String(r.name || 'Player').toLowerCase().includes(needle)) : ranked;
+  const full = ranked.length >= LB_LIMIT;
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Leaderboard" onBack={onBack} right={<TouchableOpacity onPress={load} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}><Text style={{ color: '#a9acc9', fontWeight: '700' }}>Refresh</Text></TouchableOpacity>} />
+      {!lobbyApi.configured ? (
+        <View style={{ padding: 16 }}><Text style={s.sub}>Online features are not set up yet.</Text></View>
+      ) : (
+        <FlatList data={shown} keyExtractor={(r) => r.uid} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 14, paddingBottom: 30 }}
+          ListHeaderComponent={(
+            <View>
+              <FadeUp dy={14} style={{ alignItems: 'stretch' }}>
+                <View style={{ backgroundColor: '#1d2150', borderRadius: 22, padding: 14, flexDirection: 'row', alignItems: 'center', gap: 14, borderWidth: 2, borderColor: t.cur.color }}>
+                  <RankBadge tier={t.cur} size={78} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[s.sub, { fontSize: 12 }]}>YOUR RANKING</Text>
+                    <Text style={{ color: '#fff', fontSize: 34, fontWeight: '900' }}>{loading && !mine ? '…' : mine ? `#${mine.rank}` : full ? `#${LB_LIMIT}+` : '–'}</Text>
+                    <Text style={{ color: t.cur.color, fontWeight: '800' }}>{t.cur.name} · ⭐ {myRating}</Text>
+                    <Text style={[s.sub, { fontSize: 12 }]}>{ranked.length ? `of ${ranked.length}${full ? '+' : ''} players` : 'Win online rounds to get ranked'}</Text>
+                  </View>
+                </View>
+              </FadeUp>
+              <TextInput style={[s.input, { marginTop: 12, marginBottom: 8 }]} placeholder="Search players by name" placeholderTextColor="#777" value={q} onChangeText={setQ} autoCorrect={false} autoCapitalize="none" maxLength={16} />
+              {loading && <Text style={[s.sub, { textAlign: 'center', marginVertical: 8 }]}>Loading…</Text>}
+              {!!err && <Text style={[s.sub, { textAlign: 'center', color: '#ff8a8a', marginVertical: 8 }]}>Could not load the leaderboard. Pull Refresh to try again.</Text>}
+              {!loading && !err && shown.length === 0 && <Text style={[s.sub, { textAlign: 'center', marginVertical: 14 }]}>{needle ? `No player named "${q.trim()}"` : 'No ratings yet — be the first!'}</Text>}
+            </View>
+          )}
+          renderItem={({ item: b, index }) => {
+            const you = b.uid === me;
+            const tt = tierOf(b.rating).cur;
+            return (
+              <FadeUp delay={Math.min(index, 10) * 40} dy={12} style={{ alignItems: 'stretch' }}>
+                <View style={[s.row, { paddingVertical: 8 }, you && { borderColor: '#6f78ff', backgroundColor: '#262a55' }]}>
+                  <Text style={{ width: 38, color: b.rank <= 3 ? '#ffd66b' : '#a9acc9', fontWeight: '900', fontSize: b.rank <= 3 ? 20 : 15, textAlign: 'center' }}>{b.rank <= 3 ? ['🥇', '🥈', '🥉'][b.rank - 1] : b.rank}</Text>
+                  <RankBadge tier={tt} size={40} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={s.rowText} numberOfLines={1}>{b.name || 'Player'}{you ? ' (you)' : ''}</Text>
+                    <Text style={{ color: tt.color, fontSize: 12, fontWeight: '700' }}>{tt.name}</Text>
+                  </View>
+                  <Text style={[s.rowText, { color: '#ffd66b', minWidth: 58, textAlign: 'right' }]}>⭐ {b.rating || 0}</Text>
+                </View>
+              </FadeUp>
+            );
+          }} />
+      )}
+    </View>
+  );
+}
+
 /* ---------- Account page: profile, rank, stats, Google sign-in, leaderboard, delete account ---------- */
-function AccountScreen({ onBack }) {
+function AccountScreen({ onBack, onLeaderboard }) {
   const [name, setName] = useState('');
   const [acct, setAcct] = useState(null);       // { linked, email }
   const [prof, setProf] = useState(null);       // { rating, games, wins }
@@ -1731,7 +1841,6 @@ function AccountScreen({ onBack }) {
     try {
       const a = await lobbyApi.account(); setAcct(a); setMe(a.uid);
       setProf(await lobbyApi.profile());
-      setBoard(await lobbyApi.leaderboard().catch(() => null));
     } catch (e) {}
     setLoading(false);
   };
@@ -1796,12 +1905,9 @@ function AccountScreen({ onBack }) {
             {/* profile hero */}
             <FadeUp dy={16}>
               <View style={{ backgroundColor: '#1d2150', borderRadius: 22, padding: 18, alignItems: 'center', borderWidth: 2, borderColor: t.cur.color }}>
-                <View style={{ width: 84, height: 84, borderRadius: 42, backgroundColor: t.cur.color, alignItems: 'center', justifyContent: 'center' }}>
-                  <Text style={{ fontSize: 38, fontWeight: '800', color: '#14162b' }}>{(cleanName(name)[0] || '?').toUpperCase()}</Text>
-                </View>
+                <RankBadge tier={t.cur} size={104} />
                 <Text style={[s.title, { marginTop: 10, fontSize: 22 }]}>{cleanName(name) || 'Guest player'}</Text>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4, backgroundColor: 'rgba(255,255,255,0.08)', paddingHorizontal: 12, paddingVertical: 5, borderRadius: 14 }}>
-                  <Text style={{ fontSize: 16 }}>{t.cur.emoji}</Text>
                   <Text style={{ color: t.cur.color, fontWeight: '800' }}>{t.cur.name}</Text>
                   <Text style={s.sub}>· ⭐ {rating}</Text>
                 </View>
@@ -1809,7 +1915,8 @@ function AccountScreen({ onBack }) {
                   <View style={{ height: 10, borderRadius: 5, backgroundColor: '#2d3160', overflow: 'hidden' }}>
                     <View style={{ width: `${Math.round(t.pct * 100)}%`, height: 10, backgroundColor: t.cur.color }} />
                   </View>
-                  <Text style={[s.sub, { textAlign: 'center', marginTop: 6, fontSize: 12 }]}>{t.next ? `${t.toNext} more ⭐ to reach ${t.next.emoji} ${t.next.name}` : 'Top rank reached 🎉'}</Text>
+                  <Text style={[s.sub, { textAlign: 'center', marginTop: 6, fontSize: 12 }]}>{t.next ? `${t.toNext} more ⭐ to reach ${t.next.name}` : 'Top rank reached 🎉'}</Text>
+                  <Text style={[s.sub, { textAlign: 'center', marginTop: 4, fontSize: 12, fontStyle: 'italic' }]}>{t.cur.blurb}</Text>
                 </View>
               </View>
             </FadeUp>
@@ -1843,23 +1950,23 @@ function AccountScreen({ onBack }) {
               )}
             </View>
             {/* leaderboard */}
-            <Text style={[s.label, { marginTop: 18, marginLeft: 4 }]}>🏆 Leaderboard — top players</Text>
-            {loading && <Text style={s.sub}>Loading…</Text>}
-            {board && board.length === 0 && <Text style={s.sub}>No ratings yet — be the first!</Text>}
-            {board && board.map((b, i) => {
-              const you = b.uid === me;
-              const tt = tierOf(b.rating).cur;
-              return (
-                <View key={b.uid} style={[s.row, { paddingVertical: 10 }, you && { borderColor: '#6f78ff', backgroundColor: '#262a55' }]}>
-                  <Text style={{ width: 30, color: i < 3 ? '#ffd66b' : '#a9acc9', fontWeight: '800', fontSize: 16, textAlign: 'center' }}>{i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</Text>
-                  <Text style={[s.rowText, { flex: 1 }]} numberOfLines={1}>{b.name || 'Player'}{you ? ' (you)' : ''}</Text>
-                  <Text style={{ color: tt.color, fontWeight: '700' }}>{tt.emoji}</Text>
-                  <Text style={[s.rowText, { color: '#ffd66b', minWidth: 54, textAlign: 'right' }]}>⭐ {b.rating || 0}</Text>
-                </View>
-              );
-            })}
+            <TouchableOpacity activeOpacity={0.85} onPress={onLeaderboard} style={[s.row, { marginTop: 18, borderColor: '#3a6fd8', backgroundColor: '#1d2a55' }]}>
+              <Text style={{ fontSize: 26 }}>🏆</Text>
+              <View style={{ flex: 1 }}><Text style={s.rowText}>Leaderboard</Text><Text style={s.sub}>See every player and your ranking</Text></View>
+              <Text style={s.link}>Open ›</Text>
+            </TouchableOpacity>
             {/* how ratings work */}
-            <Text style={[s.sub, { fontSize: 12, lineHeight: 18, marginTop: 10 }]}>Win online rounds to earn ⭐. Ranks: Bronze 0 · Silver 100 · Gold 300 · Platinum 600 · Diamond 1000. Rating never goes down.</Text>
+            <Text style={[s.label, { marginTop: 18, marginLeft: 4 }]}>Rank tiers</Text>
+            <Text style={[s.sub, { fontSize: 12, marginBottom: 6 }]}>Win online rounds to earn ⭐. Rating never goes down.</Text>
+            {TIERS.map((tr) => (
+              <View key={tr.id} style={[s.row, { paddingVertical: 8 }, tr.id === t.cur.id && { borderColor: tr.color, backgroundColor: '#262a55' }]}>
+                <RankBadge tier={tr} size={44} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[s.rowText, { color: tr.color }]}>{tr.name} <Text style={s.sub}>· {tr.min}{tr.id === 'oracle' ? '+' : `–${TIERS[TIERS.findIndex((x) => x.id === tr.id) + 1].min - 1}`}</Text></Text>
+                  <Text style={[s.sub, { fontSize: 12, lineHeight: 16 }]}>{tr.blurb}</Text>
+                </View>
+              </View>
+            ))}
             {/* danger zone */}
             <View style={{ marginTop: 24, borderTopWidth: 1, borderTopColor: '#2d3160', paddingTop: 16 }}>
               <Text style={[s.label, { color: '#ff8a8a' }]}>Danger zone</Text>
@@ -1913,12 +2020,10 @@ function LobbyHome({ game, onBack, onEnter, onAccount }) {
         ) : (
           <>
             <TouchableOpacity activeOpacity={0.85} onPress={onAccount} style={[s.row, { borderColor: t.cur.color }]}>
-              <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: t.cur.color, alignItems: 'center', justifyContent: 'center' }}>
-                <Text style={{ color: '#14162b', fontWeight: '800', fontSize: 18 }}>{(cleanName(name)[0] || '?').toUpperCase()}</Text>
-              </View>
+              <RankBadge tier={t.cur} size={44} />
               <View style={{ flex: 1 }}>
                 <Text style={s.rowText}>{cleanName(name) || 'Guest player'}</Text>
-                <Text style={s.sub}>{t.cur.emoji} {t.cur.name} · ⭐ {(prof && prof.rating) || 0}</Text>
+                <Text style={s.sub}>{t.cur.name} · ⭐ {(prof && prof.rating) || 0}</Text>
               </View>
               <Text style={s.link}>Account ›</Text>
             </TouchableOpacity>
@@ -2449,6 +2554,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
   const [hostOpen, setHostOpen] = useState(false);
   const [draft, setDraft] = useState('');
   const nowS = lobbyApi.serverNow();
+  useBack(() => { if (hostOpen) setHostOpen(false); else setRoleOpen(false); return true; }, hostOpen || roleOpen);
   const nameOf = (uid) => (players.find((p) => p.uid === uid) || {}).name || '?';
   const phase = ww ? ww.phase : '';
   const dead = !!(ww && ww.dead && ww.dead[me]);
@@ -2735,6 +2841,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
 
 function LobbyRoom({ lobby, roles, onExit }) {
   useKeepAwake();
+  useBack(() => { if (tab !== 'game') { setTab('game'); setPeer(null); } else leave(); return true; });
   const code = lobby.code;
   const [snap, setSnap] = useState(null);
   const [offline, setOffline] = useState(false);
@@ -3182,7 +3289,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
 // How it works: the phone records the speaker (expo-audio). The recording is handed to a tiny hidden web page (WebView) that
 // decodes it with the Web Audio API, trims the silence, reverses the samples and plays them. No internet and no upload is used.
 const LAB_HTML = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width"></head><body><script>
-var ctx = null, bufs = {}, revs = {}, cur = null;
+var ctx = null, bufs = {}, revs = {}, cur = null, curGain = null;
 function post(o) { try { window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch (e) {} }
 function ensure() {
   if (!ctx) { var C = window.AudioContext || window.webkitAudioContext; ctx = new C(); }
@@ -3275,19 +3382,50 @@ window.LAB = {
       post({ type: 'loaded', id: id, duration: tb.duration });
     }).catch(function (e) { post({ type: 'error', id: id, message: String((e && e.message) || e || 'decode failed') }); });
   },
-  play: function (id, rev) {
+  play: function (id, rev, o) {
     try { ensure(); } catch (e) {}
     this.stop();
     var b = rev ? revs[id] : bufs[id];
     if (!b) { post({ type: 'error', id: id, message: 'Nothing to play yet' }); return; }
-    var s = ctx.createBufferSource();
-    s.buffer = b; s.connect(ctx.destination);
-    s.onended = function () { if (cur === s) { cur = null; post({ type: 'ended', id: id }); } };
-    cur = s; s.start(0);
+    o = o || {};
+    var s = ctx.createBufferSource(), g = ctx.createGain();
+    s.buffer = b;
+    s.playbackRate.value = o.pitch || 1;
+    s.loop = !!o.loop;
+    g.gain.value = o.volume == null ? 1 : o.volume;
+    s.connect(g); g.connect(ctx.destination);
+    s.onended = function () { if (cur === s) { cur = null; curGain = null; post({ type: 'ended', id: id }); } };
+    cur = s; curGain = g; s.start(0);
   },
   stop: function () {
     if (cur) { var s = cur; cur = null; try { s.onended = null; s.stop(); } catch (e) {} }
   }
+};
+window.LAB.live = function (o) {
+  o = o || {};
+  if (cur) { try { cur.playbackRate.value = o.pitch || 1; cur.loop = !!o.loop; } catch (e) {} }
+  if (curGain) { try { curGain.gain.value = o.volume == null ? 1 : o.volume; } catch (e) {} }
+};
+function wavB64(buf) {
+  var nc = Math.min(2, buf.numberOfChannels), n = buf.length, sr = buf.sampleRate, bytes = n * nc * 2;
+  var ab = new ArrayBuffer(44 + bytes), v = new DataView(ab), i, c;
+  function str(o, t) { for (var k = 0; k < t.length; k++) v.setUint8(o + k, t.charCodeAt(k)); }
+  str(0, 'RIFF'); v.setUint32(4, 36 + bytes, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nc, true); v.setUint32(24, sr, true);
+  v.setUint32(28, sr * nc * 2, true); v.setUint16(32, nc * 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, bytes, true);
+  var chs = []; for (c = 0; c < nc; c++) chs.push(buf.getChannelData(c));
+  var o2 = 44;
+  for (i = 0; i < n; i++) for (c = 0; c < nc; c++) { var x = Math.max(-1, Math.min(1, chs[c][i])); v.setInt16(o2, x < 0 ? x * 32768 : x * 32767, true); o2 += 2; }
+  var u = new Uint8Array(ab), bin = '';
+  for (i = 0; i < u.length; i += 32768) bin += String.fromCharCode.apply(null, u.subarray(i, i + 32768));
+  return btoa(bin);
+}
+window.LAB.exportWav = function (id, rev) {
+  var b = rev ? revs[id] : bufs[id];
+  if (!b) { post({ type: 'wavfail', id: id, rev: !!rev, message: 'Nothing to save yet' }); return; }
+  try { post({ type: 'wav', id: id, rev: !!rev, duration: b.duration, b64: wavB64(b) }); }
+  catch (e) { post({ type: 'wavfail', id: id, rev: !!rev, message: String((e && e.message) || e) }); }
 };
 var rec = null;
 function store(id, b) {
@@ -3336,13 +3474,14 @@ const AudioLab = React.forwardRef(function AudioLab({ onEnded }, ref) {
   const wv = useRef(null);
   const pending = useRef({});
   const starting = useRef({});
+  const loaded = useRef({});
   const send = (js) => { if (wv.current) wv.current.injectJavaScript(`${js};true;`); };
   React.useImperativeHandle(ref, () => ({
     load: async (id, uri) => {
       const b64 = await readBase64(uri);
       return new Promise((resolve, reject) => {
         const t = setTimeout(() => { delete pending.current[id]; reject(new Error('Timed out while reading the audio')); }, 20000);
-        pending.current[id] = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+        pending.current[id] = { resolve: (v) => { clearTimeout(t); loaded.current[id] = true; resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
         send(`window.LAB.load(${JSON.stringify(id)}, ${JSON.stringify(b64)})`);
       });
     },
@@ -3353,10 +3492,18 @@ const AudioLab = React.forwardRef(function AudioLab({ onEnded }, ref) {
     }),
     stopRec: (id) => new Promise((resolve, reject) => {
       const t = setTimeout(() => { delete pending.current[id]; reject(new Error('Timed out while processing the recording')); }, 20000);
-      pending.current[id] = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+      pending.current[id] = { resolve: (v) => { clearTimeout(t); loaded.current[id] = true; resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
       send(`window.LAB.stopRec(${JSON.stringify(id)})`);
     }),
-    play: (id, reverse) => send(`window.LAB.play(${JSON.stringify(id)}, ${reverse ? 'true' : 'false'})`),
+    ensure: async function (id, uri) { if (!loaded.current[id]) await this.load(id, uri); },
+    exportWav: (id, reverse) => new Promise((resolve, reject) => {
+      const key = `wav:${id}:${reverse ? 1 : 0}`;
+      const t = setTimeout(() => { delete pending.current[key]; reject(new Error('Timed out while saving the audio')); }, 20000);
+      pending.current[key] = { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } };
+      send(`window.LAB.exportWav(${JSON.stringify(id)}, ${reverse ? 'true' : 'false'})`);
+    }),
+    play: (id, reverse, o) => send(`window.LAB.play(${JSON.stringify(id)}, ${reverse ? 'true' : 'false'}, ${JSON.stringify({ pitch: (o && o.pitch) || 1, volume: o && o.volume != null ? o.volume : 1, loop: !!(o && o.loop) })})`),
+    live: (o) => send(`window.LAB.live(${JSON.stringify({ pitch: (o && o.pitch) || 1, volume: o && o.volume != null ? o.volume : 1, loop: !!(o && o.loop) })})`),
     stop: () => send('window.LAB.stop()'),
   }));
   const onMessage = (e) => {
@@ -3364,6 +3511,8 @@ const AudioLab = React.forwardRef(function AudioLab({ onEnded }, ref) {
     try { m = JSON.parse(e.nativeEvent.data); } catch (err) { return; }
     if (m.type === 'recstarted' && starting.current[m.id]) { starting.current[m.id].resolve(); delete starting.current[m.id]; }
     else if (m.type === 'recfail' && starting.current[m.id]) { starting.current[m.id].reject(new Error(m.message)); delete starting.current[m.id]; }
+    else if (m.type === 'wav' && pending.current[`wav:${m.id}:${m.rev ? 1 : 0}`]) { const k = `wav:${m.id}:${m.rev ? 1 : 0}`; pending.current[k].resolve(m); delete pending.current[k]; }
+    else if (m.type === 'wavfail' && pending.current[`wav:${m.id}:${m.rev ? 1 : 0}`]) { const k = `wav:${m.id}:${m.rev ? 1 : 0}`; pending.current[k].reject(new Error(m.message)); delete pending.current[k]; }
     else if (m.type === 'loaded' && pending.current[m.id]) { pending.current[m.id].resolve(m); delete pending.current[m.id]; }
     else if (m.type === 'error') {
       if (pending.current[m.id]) { pending.current[m.id].reject(new Error(m.message)); delete pending.current[m.id]; }
@@ -3378,150 +3527,418 @@ const AudioLab = React.forwardRef(function AudioLab({ onEnded }, ref) {
   );
 });
 
-function ReverseGame({ word, category, onNewWord, onCategory, onExit }) {
-  const lab = useRef(null);
+/* ---------- REVERSE game: settings, recording library, screens ---------- */
+const REV_SET_KEY = 'anaxios-rev-settings-v1';
+const REV_LIB_KEY = 'anaxios-rev-library-v1';
+const REV_DEFAULTS = { pitch: 1, volume: 1, loop: false };
+
+// Hardware / gesture "back" (Android back button or swipe from the screen edge). The newest registered handler runs first; return true when handled.
+function useBack(fn, active = true) {
+  const r = useRef(fn);
+  r.current = fn;
+  useEffect(() => {
+    if (!active) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => !!r.current());
+    return () => sub.remove();
+  }, [active]);
+}
+
+function useRevSettings() {
+  const [set, setSet] = useState(REV_DEFAULTS);
+  useEffect(() => {
+    AsyncStorage.getItem(REV_SET_KEY).then((v) => { if (v) { try { setSet({ ...REV_DEFAULTS, ...JSON.parse(v) }); } catch (e) {} } }).catch(() => {});
+  }, []);
+  const change = (patch) => setSet((cur) => {
+    const n = { ...cur, ...patch };
+    AsyncStorage.setItem(REV_SET_KEY, JSON.stringify(n)).catch(() => {});
+    return n;
+  });
+  return [set, change];
+}
+
+// ----- the recording library: WAV files in the app's own folder + a list saved in AsyncStorage
+const revFolder = () => {
+  const d = new Directory(Paths.document, 'recordings');
+  try { d.create({ intermediates: true, idempotent: true }); } catch (e) {}
+  return d;
+};
+const revFileOf = (clip) => new File(revFolder(), clip.file);
+const safeName = (t) => (String(t || 'clip').replace(/[^A-Za-z0-9 _-]/g, '').trim().replace(/\s+/g, '-').slice(0, 40) || 'clip');
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const b64ToBytes = (b64) => {
+  const clean = String(b64).replace(/[^A-Za-z0-9+/]/g, '');
+  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+  let o = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = B64.indexOf(clean[i]), b = B64.indexOf(clean[i + 1]);
+    const c = i + 2 < clean.length ? B64.indexOf(clean[i + 2]) : -1, d = i + 3 < clean.length ? B64.indexOf(clean[i + 3]) : -1;
+    out[o++] = (a << 2) | (b >> 4);
+    if (c >= 0) out[o++] = ((b & 15) << 4) | (c >> 2);
+    if (d >= 0) out[o++] = ((c & 3) << 6) | d;
+  }
+  return out.subarray(0, o);
+};
+// the file must hold the real audio bytes (writing the base64 text would make an unplayable file)
+const writeB64 = async (file, b64) => {
+  try { file.create({ overwrite: true }); } catch (e) {}
+  await file.write(b64ToBytes(b64));
+};
+function useRevLib() {
+  const [clips, setClips] = useState([]);
+  const ref = useRef([]);
+  useEffect(() => {
+    AsyncStorage.getItem(REV_LIB_KEY).then((v) => {
+      if (!v) return;
+      try { const list = JSON.parse(v); if (Array.isArray(list)) { ref.current = list; setClips(list); } } catch (e) {}
+    }).catch(() => {});
+  }, []);
+  const commit = (list) => { ref.current = list; setClips(list); AsyncStorage.setItem(REV_LIB_KEY, JSON.stringify(list)).catch(() => {}); };
+  const add = async (items) => {            // items: [{ title, kind: 'word'|'copy'|'rec', dur, b64 }]
+    const made = [];
+    for (const it of items) {
+      const id = `c${Date.now().toString(36)}${Math.floor(Math.random() * 46656).toString(36)}`;
+      const file = `${id}.wav`;
+      await writeB64(new File(revFolder(), file), it.b64);
+      made.push({ id, title: it.title, kind: it.kind, dur: it.dur, at: Date.now(), file });
+    }
+    commit([...made, ...ref.current]);
+    return made;
+  };
+  const rename = (id, title) => commit(ref.current.map((c) => (c.id === id ? { ...c, title } : c)));
+  const remove = (id) => {
+    const c = ref.current.find((x) => x.id === id);
+    if (c) { try { revFileOf(c).delete(); } catch (e) {} }
+    commit(ref.current.filter((x) => x.id !== id));
+  };
+  return { clips, add, rename, remove };
+}
+// shares a clip as a .wav file (the reversed version is rendered by the hidden audio page first)
+async function shareClip(lab, clip, reverse) {
+  if (!(await Sharing.isAvailableAsync())) { Alert.alert('Sharing is not available', 'This phone cannot share files from the app.'); return; }
+  const out = new File(Paths.cache, `${safeName(clip.title)}${reverse ? '-reversed' : ''}.wav`);
+  let b64;
+  if (reverse) {
+    await lab.ensure(clip.id, revFileOf(clip).uri);
+    b64 = (await lab.exportWav(clip.id, true)).b64;
+  } else b64 = await readBase64(revFileOf(clip).uri);
+  await writeB64(out, b64);
+  await Sharing.shareAsync(out.uri, { mimeType: 'audio/wav', dialogTitle: `Share ${clip.title}` });
+}
+const fmtDur = (d) => `${Math.max(0.1, d || 0).toFixed(1)}s`;
+const fmtAt = (t) => { try { return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); } catch (e) { return ''; } };
+
+// ----- small animated bits
+const Eq = ({ on, color = '#6ee7a8', h = 22 }) => {
+  const v = useRef([0, 1, 2, 3, 4].map(() => new Animated.Value(0.3))).current;
+  useEffect(() => {
+    if (!on) { v.forEach((x) => x.setValue(0.3)); return undefined; }
+    const loops = v.map((x, i) => Animated.loop(Animated.sequence([
+      Animated.timing(x, { toValue: 1, duration: 260 + i * 70, useNativeDriver: true }),
+      Animated.timing(x, { toValue: 0.25, duration: 300 + i * 50, useNativeDriver: true }),
+    ])));
+    loops.forEach((l) => l.start());
+    return () => loops.forEach((l) => l.stop());
+  }, [on]);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', height: h, gap: 3 }}>
+      {v.map((x, i) => <Animated.View key={i} style={{ width: 4, height: h, borderRadius: 2, backgroundColor: color, transform: [{ scaleY: x }] }} />)}
+    </View>
+  );
+};
+const Pulse = ({ on, color, size, children }) => {
+  const v = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!on) { v.setValue(0); return undefined; }
+    const l = Animated.loop(Animated.timing(v, { toValue: 1, duration: 1100, easing: Easing.out(Easing.quad), useNativeDriver: true }));
+    l.start();
+    return () => l.stop();
+  }, [on]);
+  return (
+    <View style={{ width: size + 56, height: size + 56, alignItems: 'center', justifyContent: 'center' }}>
+      {on && <Animated.View pointerEvents="none" style={{ position: 'absolute', width: size, height: size, borderRadius: size / 2, borderWidth: 3, borderColor: color, opacity: v.interpolate({ inputRange: [0, 1], outputRange: [0.8, 0] }), transform: [{ scale: v.interpolate({ inputRange: [0, 1], outputRange: [1, 1.55] }) }] }} />}
+      {children}
+    </View>
+  );
+};
+
+// a draggable slider with − / + buttons
+function SliderRow({ icon, title, sub, value, onChange, min, max, step, format }) {
+  const wRef = useRef(1);
+  const startX = useRef(0);
+  const cb = useRef(onChange);
+  cb.current = onChange;
+  const round = (v) => Number(Math.min(max, Math.max(min, Math.round(v / step) * step)).toFixed(2));
+  const fromX = (x) => cb.current(round(min + Math.min(1, Math.max(0, x / wRef.current)) * (max - min)));
+  const pan = useRef(PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: (e) => { startX.current = e.nativeEvent.locationX; fromX(startX.current); },
+    onPanResponderMove: (e, g) => fromX(startX.current + g.dx),
+  })).current;
+  const frac = Math.min(1, Math.max(0, (value - min) / (max - min)));
+  const bump = (d) => cb.current(round(value + d * step));
+  const roundBtn = (label, d) => (
+    <TouchableOpacity onPress={() => bump(d)} activeOpacity={0.7} style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: '#2d3160', alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ color: '#fff', fontSize: 22, fontWeight: '800', marginTop: -2 }}>{label}</Text>
+    </TouchableOpacity>
+  );
+  return (
+    <View style={[s.row, { flexDirection: 'column', alignItems: 'stretch', gap: 6 }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+        <Text style={{ fontSize: 24 }}>{icon}</Text>
+        <View style={{ flex: 1 }}>
+          <Text style={s.rowText}>{title}</Text>
+          {!!sub && <Text style={s.sub}>{sub}</Text>}
+        </View>
+        <Text style={{ color: '#ffd66b', fontSize: 20, fontWeight: '900', fontVariant: ['tabular-nums'] }}>{format(value)}</Text>
+      </View>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+        {roundBtn('−', -1)}
+        <View style={{ flex: 1, height: 40, justifyContent: 'center' }} onLayout={(e) => { wRef.current = Math.max(1, e.nativeEvent.layout.width); }} {...pan.panHandlers}>
+          <View pointerEvents="none" style={{ height: 8, borderRadius: 4, backgroundColor: '#2a2e55', overflow: 'hidden' }}>
+            <View style={{ width: `${frac * 100}%`, height: 8, backgroundColor: '#6f78ff' }} />
+          </View>
+          <View pointerEvents="none" style={{ position: 'absolute', left: `${frac * 100}%`, marginLeft: -12, width: 24, height: 24, borderRadius: 12, backgroundColor: '#fff', borderWidth: 3, borderColor: '#6f78ff' }} />
+        </View>
+        {roundBtn('+', 1)}
+      </View>
+    </View>
+  );
+}
+function RevSettingsPanel({ set, onChange }) {
+  return (
+    <View>
+      <SliderRow icon="🎚️" title="Pitch" sub="Higher is squeakier and faster, lower is deeper and slower" value={set.pitch} onChange={(v) => onChange({ pitch: v })} min={0.5} max={2} step={0.1} format={(v) => `${v.toFixed(1)}×`} />
+      <SliderRow icon="🔊" title="Volume" sub="Boost it if the recording is quiet" value={set.volume} onChange={(v) => onChange({ volume: v })} min={0} max={1.5} step={0.1} format={(v) => `${Math.round(v * 100)}%`} />
+      <SwitchRow title="🔁 Loop playback" sub="Keep playing until you tap Stop" value={set.loop} onChange={(v) => onChange({ loop: v })} />
+      <Btn title="Reset to default" kind="ghost" sfx="deny" onPress={() => onChange(REV_DEFAULTS)} style={{ marginTop: 12 }} />
+    </View>
+  );
+}
+function RevSettingsScreen({ set, onChange, onBack }) {
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Reverse Settings" onBack={onBack} />
+      <ScrollView contentContainerStyle={{ padding: 16 }}>
+        <FadeUp dy={16}><Text style={[s.sub, { marginBottom: 10, lineHeight: 20 }]}>These apply every time the Reverse game or your library plays a sound. Changes are saved automatically.</Text></FadeUp>
+        <RevSettingsPanel set={set} onChange={onChange} />
+      </ScrollView>
+    </View>
+  );
+}
+const SettingsModal = ({ visible, onClose, set, onChange }) => (
+  <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <View style={{ flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.6)' }}>
+      <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={onClose} />
+      <View style={{ backgroundColor: '#1a1d38', padding: 16, borderTopLeftRadius: 22, borderTopRightRadius: 22 }}>
+        <Text style={[s.title, { textAlign: 'center', marginBottom: 8 }]}>Playback settings</Text>
+        <RevSettingsPanel set={set} onChange={onChange} />
+        <Btn title="Done" onPress={onClose} style={{ marginTop: 12 }} />
+      </View>
+    </View>
+  </Modal>
+);
+
+// records through the hidden audio page (raw samples); falls back to the phone recorder + decoding
+function useLabRecorder(lab, onDone) {
   const recorder = ExpoAudio.useAudioRecorder(ExpoAudio.RecordingPresets.HIGH_QUALITY);
-  const [stage, setStage] = useState('say');          // say -> listen -> imitate -> guess -> reveal
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [have, setHave] = useState({ orig: false, imit: false });
-  const [playing, setPlaying] = useState(false);
-  const [showWord, setShowWord] = useState(false);
-  const recRef = useRef(false);
-  const recWhich = useRef('orig');
-  const recMode = useRef('web');
-  const stopTimer = useRef(null);
-
-  useEffect(() => { setStage('say'); setHave({ orig: false, imit: false }); setShowWord(false); setRecording(false); recRef.current = false; setPlaying(false); }, [word]);
-  useEffect(() => { if (lab.current) lab.current.stop(); setPlaying(false); }, [stage]);
-  useEffect(() => () => {
-    clearTimeout(stopTimer.current);
-    try { if (lab.current) lab.current.stop(); } catch (e) {}
-    try { ExpoAudio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }); } catch (e) {}
-  }, []);
-
-  const stopRec = async () => {
-    clearTimeout(stopTimer.current);
-    if (!recRef.current) return;
-    recRef.current = false;
+  const on = useRef(false);
+  const which = useRef('orig');
+  const mode = useRef('web');
+  const timer = useRef(null);
+  const done = useRef(onDone);
+  done.current = onDone;
+  const stop = async () => {
+    clearTimeout(timer.current);
+    if (!on.current) return;
+    on.current = false;
     setRecording(false);
     setBusy(true);
-    const which = recWhich.current;
+    const id = which.current;
     try {
-      if (recMode.current === 'web') await lab.current.stopRec(which);
+      if (mode.current === 'web') await lab.current.stopRec(id);
       else {
         await recorder.stop();
         const uri = recorder.uri;
         await ExpoAudio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
         if (!uri) throw new Error('Nothing was recorded');
-        await lab.current.load(which, uri);
+        await lab.current.load(id, uri);
       }
-      setHave((h) => ({ ...h, [which]: true }));
+      if (done.current) await done.current(id);
     } catch (e) {
       Alert.alert('Could not use that recording', `${(e && e.message) || e}\n\nTry again and speak a little louder.`);
     }
     setBusy(false);
   };
-  const startRec = async (which) => {
-    if (recRef.current || busy) return;
+  const start = async (id, maxMs = 7000) => {
+    if (on.current || busy) return;
     try {
       const perm = await ExpoAudio.AudioModule.requestRecordingPermissionsAsync();
       if (!perm.granted) { Alert.alert('Microphone needed', 'Allow microphone access for this app in your phone settings to record your voice.'); return; }
       if (lab.current) lab.current.stop();
-      setPlaying(false);
-      recWhich.current = which;
-      recMode.current = 'web';
-      try { await lab.current.startRec(which); }          // preferred: raw samples recorded inside the hidden page
+      which.current = id;
+      mode.current = 'web';
+      try { await lab.current.startRec(id); }
       catch (e) {
-        recMode.current = 'native';                       // fallback: phone recorder + decoding
+        mode.current = 'native';
         await ExpoAudio.setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
         await recorder.prepareToRecordAsync();
         recorder.record();
       }
-      recRef.current = true;
+      on.current = true;
       setRecording(true);
-      stopTimer.current = setTimeout(stopRec, 7000);   // words are short: stop automatically after 7 seconds
+      timer.current = setTimeout(stop, maxMs);
     } catch (e) {
       Alert.alert('Could not start recording', String((e && e.message) || e));
     }
   };
-  const play = (id, reverse) => { setPlaying(true); lab.current.play(id, reverse); };
-  const stopPlay = () => { lab.current.stop(); setPlaying(false); };
-  const toggleRec = (which) => (recording ? stopRec() : startRec(which));
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+    try { ExpoAudio.setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }); } catch (e) {}
+  }, []);
+  return { recording, busy, start, stop, toggle: (id, ms) => (on.current ? stop() : start(id, ms)) };
+}
 
-  const recButton = (which, doneKey) => (
-    <View style={{ alignItems: 'center', marginVertical: 16 }}>
-      <TouchableOpacity activeOpacity={0.8} disabled={busy} onPress={() => toggleRec(which)}
-        style={{ width: 120, height: 120, borderRadius: 60, alignItems: 'center', justifyContent: 'center', backgroundColor: recording ? '#d63a4a' : '#3a3f78', borderWidth: 4, borderColor: recording ? '#ff9aa5' : '#6f78ff', opacity: busy ? 0.5 : 1 }}>
-        <Text style={{ fontSize: 46 }}>{recording ? '⏹' : '🎙'}</Text>
+const MicButton = ({ rec, id, doneText, ms }) => (
+  <View style={{ alignItems: 'center', marginVertical: 6 }}>
+    <Pulse on={rec.recording} color="#ff6b7a" size={116}>
+      <TouchableOpacity activeOpacity={0.8} disabled={rec.busy} onPress={() => rec.toggle(id, ms)}
+        style={{ width: 116, height: 116, borderRadius: 58, alignItems: 'center', justifyContent: 'center', backgroundColor: rec.recording ? '#d63a4a' : '#3a3f78', borderWidth: 4, borderColor: rec.recording ? '#ff9aa5' : '#6f78ff', opacity: rec.busy ? 0.5 : 1 }}>
+        <Text style={{ fontSize: 44 }}>{rec.recording ? '⏹' : '🎙'}</Text>
       </TouchableOpacity>
-      <Text style={[s.rowText, { marginTop: 10, textAlign: 'center' }]}>
-        {busy ? 'Processing…' : recording ? 'Recording… tap to stop' : have[doneKey] ? '✓ Recorded — tap to record again' : 'Tap to record'}
-      </Text>
+    </Pulse>
+    <Text style={[s.rowText, { textAlign: 'center' }]}>{rec.busy ? 'Processing…' : rec.recording ? 'Recording… tap to stop' : doneText || 'Tap to record'}</Text>
+  </View>
+);
+const PlayPad = ({ on, label, sub, color = '#2f8f83', onPress }) => (
+  <TouchableOpacity activeOpacity={0.85} onPress={onPress} style={{ flexDirection: 'row', alignItems: 'center', gap: 14, backgroundColor: '#1e2140', borderRadius: 18, padding: 12, marginBottom: 10, borderWidth: 2, borderColor: on ? color : 'transparent' }}>
+    <View style={{ width: 54, height: 54, borderRadius: 27, backgroundColor: color, alignItems: 'center', justifyContent: 'center' }}>
+      <Text style={{ color: '#fff', fontSize: 24 }}>{on ? '⏹' : '▶'}</Text>
+    </View>
+    <View style={{ flex: 1 }}>
+      <Text style={s.rowText}>{on ? 'Tap to stop' : label}</Text>
+      {!!sub && <Text style={s.sub}>{sub}</Text>}
+    </View>
+    <Eq on={on} color={color} />
+  </TouchableOpacity>
+);
+
+const REV_STEPS = [['say', 'Say it'], ['listen', 'Listen'], ['imitate', 'Copy it'], ['guess', 'Guess']];
+function StepBar({ stage }) {
+  const idx = stage === 'reveal' ? 4 : REV_STEPS.findIndex((x) => x[0] === stage);
+  return (
+    <View style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 20, marginTop: 2 }}>
+      {REV_STEPS.map((st, i) => (
+        <View key={st[0]} style={{ flex: 1, alignItems: 'center' }}>
+          <View style={{ height: 6, alignSelf: 'stretch', borderRadius: 3, backgroundColor: i < idx ? '#3ddc97' : i === idx ? '#6f78ff' : '#2a2e55' }} />
+          <Text style={{ color: i === idx ? '#fff' : '#7f83a8', fontSize: 11, marginTop: 4, fontWeight: i === idx ? '800' : '500' }}>{i < idx ? '✓ ' : ''}{st[1]}</Text>
+        </View>
+      ))}
     </View>
   );
-  const playButton = (id, reverse, label) => (
-    <Btn title={playing ? '⏹ Stop' : label} sfx="none" onPress={() => (playing ? stopPlay() : play(id, reverse))} style={{ marginBottom: 10 }} />
-  );
-  const confirmExit = () => Alert.alert('Leave the game?', 'Return to the main menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'Leave', style: 'destructive', onPress: onExit }]);
-  const titles = { say: 'Step 1 · Say the word', listen: 'Step 2 · Listen backwards', imitate: 'Step 3 · Copy the backwards sound', guess: 'Step 4 · Guess the word!', reveal: 'The word was…' };
+}
+
+function ReverseGame({ word, category, settings, onSettings, onSaveClips, onNewWord, onCategory, onLevel, onExit }) {
+  const lab = useRef(null);
+  const [stage, setStage] = useState('say');          // say -> listen -> imitate -> guess -> reveal
+  const [have, setHave] = useState({ orig: false, imit: false });
+  const [playing, setPlaying] = useState('');
+  const [showWord, setShowWord] = useState(false);
+  const [saved, setSaved] = useState('');             // '' | 'saving' | 'saved'
+  const [showSet, setShowSet] = useState(false);
+  const rec = useLabRecorder(lab, (which) => setHave((h) => ({ ...h, [which]: true })));
+
+  useEffect(() => { setStage('say'); setHave({ orig: false, imit: false }); setShowWord(false); setPlaying(''); setSaved(''); }, [word]);
+  useEffect(() => { if (lab.current) lab.current.stop(); setPlaying(''); }, [stage]);
+  useEffect(() => { if (rec.recording) setPlaying(''); }, [rec.recording]);
+  useEffect(() => { if (lab.current) lab.current.live(settings); }, [settings]);
+  useEffect(() => () => { try { if (lab.current) lab.current.stop(); } catch (e) {} }, []);
+
+  const play = (id, reverse) => { setPlaying(`${id}:${reverse ? 1 : 0}`); lab.current.play(id, reverse, settings); };
+  const stopPlay = () => { lab.current.stop(); setPlaying(''); };
+  const pad = (id, reverse, label, sub, color) => {
+    const key = `${id}:${reverse ? 1 : 0}`;
+    return <PlayPad on={playing === key} label={label} sub={sub} color={color} onPress={() => (playing === key ? stopPlay() : play(id, reverse))} />;
+  };
+  const confirmExit = () => Alert.alert('Leave the game?', 'Return to the Reverse menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'Leave', style: 'destructive', onPress: onExit }]);
+  useBack(() => { confirmExit(); return true; });
+  const saveAll = async () => {
+    if (saved) return;
+    setSaved('saving');
+    try {
+      const items = [];
+      const a = await lab.current.exportWav('orig', false);
+      items.push({ title: word, kind: 'word', dur: a.duration, b64: a.b64 });
+      if (have.imit) { const b = await lab.current.exportWav('imit', false); items.push({ title: `${word} (copy)`, kind: 'copy', dur: b.duration, b64: b.b64 }); }
+      await onSaveClips(items);
+      setSaved('saved');
+    } catch (e) { setSaved(''); Alert.alert('Could not save', String((e && e.message) || e)); }
+  };
+  const titles = { say: 'Say the word', listen: 'Listen backwards', imitate: 'Copy the backwards sound', guess: 'Guess the word!', reveal: 'The word was…' };
 
   return (
     <View style={{ flex: 1 }}>
-      <Header title="Reverse Game" onBack={confirmExit} />
-      <ScrollView contentContainerStyle={{ padding: 20, alignItems: 'center' }} keyboardShouldPersistTaps="handled">
-        <Text style={s.sub}>Category: {category}</Text>
-        <Text style={[s.title, { fontSize: 24, textAlign: 'center', marginVertical: 8 }]}>{titles[stage]}</Text>
+      <Header title="Reverse Game" onBack={confirmExit} right={<TouchableOpacity onPress={() => setShowSet(true)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}><Text style={{ fontSize: 22 }}>⚙️</Text></TouchableOpacity>} />
+      <StepBar stage={stage} />
+      <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 12, alignItems: 'stretch' }} keyboardShouldPersistTaps="handled">
+        <FadeUp key={stage} dy={14} style={{ alignItems: 'stretch' }}>
+          <View style={{ alignSelf: 'center', backgroundColor: '#262a4d', borderRadius: 14, paddingHorizontal: 12, paddingVertical: 4, marginBottom: 6 }}>
+            <Text style={{ color: '#a9acc9', fontSize: 12, fontWeight: '700' }}>{category}</Text>
+          </View>
+          <Text style={[s.title, { fontSize: 25, textAlign: 'center', marginBottom: 12 }]}>{titles[stage]}</Text>
 
-        {stage === 'say' && (
-          <>
-            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21 }]}>Only the speaker should look at the screen. Say the word clearly, then stop recording.</Text>
-            <TouchableOpacity activeOpacity={0.85} onPress={() => setShowWord(!showWord)} style={[s.row, { justifyContent: 'center', marginTop: 16, alignSelf: 'stretch' }]}>
-              <Text style={[s.title, { fontSize: showWord ? 34 : 18, textAlign: 'center', color: showWord ? '#6ee7a8' : '#a9acc9' }]}>{showWord ? word : 'Tap to show the word'}</Text>
-            </TouchableOpacity>
-            {recButton('orig', 'orig')}
-          </>
-        )}
-        {stage === 'listen' && (
-          <>
-            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Listen as many times as you like. Next you will copy these strange sounds exactly — don't say the word, copy the noise!</Text>
-            {playButton('orig', true, '▶ Play it backwards')}
-          </>
-        )}
-        {stage === 'imitate' && (
-          <>
-            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Say what you just heard, as close as you can. Your recording will be flipped back around for the group.</Text>
-            {playButton('orig', true, '▶ Hear the backwards sound again')}
-            {recButton('imit', 'imit')}
-          </>
-        )}
-        {stage === 'guess' && (
-          <>
-            <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 14 }]}>Everyone listen carefully! Your copy is played backwards again — can you hear the original word?</Text>
-            {playButton('imit', true, '▶ Play it for the group')}
-          </>
-        )}
-        {stage === 'reveal' && (
-          <>
-            <Text style={[s.title, { fontSize: 44, color: '#6ee7a8', textAlign: 'center', marginVertical: 10 }]}>{word}</Text>
-            <View style={{ alignSelf: 'stretch', marginTop: 8 }}>
-              {playButton('imit', true, '▶ The copy, backwards')}
-              <Btn title="▶ Original recording" kind="ghost" sfx="none" onPress={() => play('orig', false)} style={{ marginBottom: 10 }} />
-              <Btn title="▶ Original, backwards" kind="ghost" sfx="none" onPress={() => play('orig', true)} />
-            </View>
-          </>
-        )}
+          {stage === 'say' && (
+            <>
+              <Text style={[s.sub, { textAlign: 'center', lineHeight: 21 }]}>Only the speaker looks at the screen. Say the word clearly, then stop recording.</Text>
+              <TouchableOpacity activeOpacity={0.85} onPress={() => setShowWord(!showWord)} style={{ alignItems: 'center', justifyContent: 'center', marginVertical: 14, minHeight: 84, borderRadius: 20, backgroundColor: '#1e2140', borderWidth: 2, borderColor: showWord ? '#3ddc97' : '#3a3f78', borderStyle: showWord ? 'solid' : 'dashed', padding: 12 }}>
+                <Text style={[s.title, { fontSize: showWord ? 32 : 17, textAlign: 'center', color: showWord ? '#6ee7a8' : '#a9acc9' }]}>{showWord ? word : '👀 Tap to show the word'}</Text>
+              </TouchableOpacity>
+              <MicButton rec={rec} id="orig" doneText={have.orig ? '✓ Recorded — tap to record again' : 'Tap to record'} />
+            </>
+          )}
+          {stage === 'listen' && (
+            <>
+              <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 16 }]}>Listen as many times as you like. Next you will copy these strange sounds — don't say the word, copy the noise!</Text>
+              {pad('orig', true, 'Play it backwards', 'Your recording, flipped', '#2f8f83')}
+            </>
+          )}
+          {stage === 'imitate' && (
+            <>
+              <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 12 }]}>Say what you just heard, as close as you can. Your copy will be flipped back around for the group.</Text>
+              {pad('orig', true, 'Hear the backwards sound again', null, '#2f8f83')}
+              <MicButton rec={rec} id="imit" doneText={have.imit ? '✓ Recorded — tap to record again' : 'Tap to record your copy'} />
+            </>
+          )}
+          {stage === 'guess' && (
+            <>
+              <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 16 }]}>Everyone listen carefully! The copy is played backwards again — can you hear the original word?</Text>
+              {pad('imit', true, 'Play it for the group', 'The copy, flipped back', '#e0952b')}
+            </>
+          )}
+          {stage === 'reveal' && (
+            <>
+              <PopIn from={0.5}><Text style={[s.title, { fontSize: 42, color: '#6ee7a8', textAlign: 'center', marginVertical: 10 }]}>{word}</Text></PopIn>
+              {pad('imit', true, 'The copy, backwards', 'What the group heard', '#e0952b')}
+              {pad('orig', false, 'Original recording', null, '#3a6fd8')}
+              {pad('orig', true, 'Original, backwards', null, '#2f8f83')}
+              <Btn title={saved === 'saved' ? '✓ Saved to your library' : saved === 'saving' ? 'Saving…' : '💾 Save to recording library'} kind="ghost" sfx="none" disabled={!!saved} onPress={saveAll} style={{ marginTop: 4 }} />
+            </>
+          )}
+        </FadeUp>
       </ScrollView>
 
       <View style={s.footer}>
-        {stage === 'say' && <Btn title="Hear it backwards ›" disabled={!have.orig || recording || busy} onPress={() => setStage('listen')} />}
+        {stage === 'say' && <Btn title="Hear it backwards ›" disabled={!have.orig || rec.recording || rec.busy} onPress={() => setStage('listen')} />}
         {stage === 'listen' && (
           <View style={{ flexDirection: 'row', gap: 10 }}>
             <Btn title="‹ Re-record" kind="ghost" sfx="deny" onPress={() => setStage('say')} style={{ flex: 1 }} />
             <Btn title="Record my copy ›" onPress={() => setStage('imitate')} style={{ flex: 2 }} />
           </View>
         )}
-        {stage === 'imitate' && <Btn title="Let the group guess ›" disabled={!have.imit || recording || busy} onPress={() => setStage('guess')} />}
+        {stage === 'imitate' && <Btn title="Let the group guess ›" disabled={!have.imit || rec.recording || rec.busy} onPress={() => setStage('guess')} />}
         {stage === 'guess' && (
           <View style={{ flexDirection: 'row', gap: 10 }}>
             <Btn title="‹ Try again" kind="ghost" sfx="deny" onPress={() => { setHave((h) => ({ ...h, imit: false })); setStage('imitate'); }} style={{ flex: 1 }} />
@@ -3531,14 +3948,197 @@ function ReverseGame({ word, category, onNewWord, onCategory, onExit }) {
         {stage === 'reveal' && (
           <>
             <Btn title="New word" onPress={onNewWord} style={{ marginBottom: 10 }} />
-            <View style={{ flexDirection: 'row', gap: 10 }}>
-              <Btn title="Change category" kind="ghost" sfx="deny" onPress={onCategory} style={{ flex: 1 }} />
-              <Btn title="Main menu" kind="ghost" sfx="deny" onPress={onExit} style={{ flex: 1 }} />
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <Btn title="Categories" kind="ghost" sfx="deny" onPress={onCategory} style={{ flex: 1 }} />
+              <Btn title="Difficulty" kind="ghost" sfx="deny" onPress={onLevel} style={{ flex: 1 }} />
+              <Btn title="Menu" kind="ghost" sfx="deny" onPress={onExit} style={{ flex: 1 }} />
             </View>
           </>
         )}
       </View>
-      <AudioLab ref={lab} onEnded={() => setPlaying(false)} />
+      <SettingsModal visible={showSet} onClose={() => setShowSet(false)} set={settings} onChange={onSettings} />
+      <AudioLab ref={lab} onEnded={() => setPlaying('')} />
+    </View>
+  );
+}
+
+// ----- Reverse menu (the entry page)
+function RevMenu({ count, onPlay, onLibrary, onSettings, onBack }) {
+  const card = (delay, icon, title, sub, color, onPress, badge) => (
+    <FadeUp key={title} delay={delay} dy={26} style={{ alignItems: 'stretch' }}>
+      <TouchableOpacity activeOpacity={0.88} onPress={() => { Sound.play('proceed'); onPress(); }}
+        style={{ flexDirection: 'row', alignItems: 'center', gap: 14, backgroundColor: color, borderRadius: 22, padding: 18, marginBottom: 14 }}>
+        <Text style={{ fontSize: 40 }}>{icon}</Text>
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: '#fff', fontSize: 20, fontWeight: '900' }}>{title}</Text>
+          <Text style={{ color: 'rgba(255,255,255,0.85)', fontSize: 13, marginTop: 2 }}>{sub}</Text>
+        </View>
+        {badge > 0 && <View style={{ backgroundColor: 'rgba(0,0,0,0.3)', borderRadius: 12, paddingHorizontal: 10, paddingVertical: 3 }}><Text style={{ color: '#fff', fontWeight: '800' }}>{badge}</Text></View>}
+        <Text style={{ color: '#fff', fontSize: 30, marginTop: -3 }}>›</Text>
+      </TouchableOpacity>
+    </FadeUp>
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Reverse Game" onBack={onBack} />
+      <ScrollView contentContainerStyle={{ padding: 20 }}>
+        <View style={{ alignItems: 'center', marginVertical: 14 }}>
+          <Bob amount={6} duration={1200}><Text style={{ fontSize: 76 }}>🔁</Text></Bob>
+          <FadeUp delay={150} dy={10}><Text style={[s.sub, { textAlign: 'center', marginTop: 8, lineHeight: 21 }]}>Say a word, hear it backwards, copy the sound — and let the group guess!</Text></FadeUp>
+        </View>
+        {card(100, '🎙', 'Play', 'Pick categories and a difficulty', '#2f8f83', onPlay, 0)}
+        {card(200, '📼', 'Recording library', 'Play, reverse and share your clips', '#3a6fd8', onLibrary, count)}
+        {card(300, '🎚️', 'Settings', 'Pitch, volume and loop playback', '#6a4fd6', onSettings, 0)}
+      </ScrollView>
+    </View>
+  );
+}
+
+// ----- difficulty page
+function RevLevel({ cats, level, onLevel, onBack, onStart }) {
+  const chosen = REVERSE_CATEGORIES.filter((c) => cats[c.id]);
+  const count = (id) => chosen.reduce((a, c) => a + reverseWordsFor(c, id).length, 0);
+  const samples = useMemo(() => {
+    const o = {};
+    REVERSE_LEVELS.forEach((l) => {
+      const pool = chosen.flatMap((c) => reverseWordsFor(c, l.id).map((x) => x.w));
+      o[l.id] = pool.length ? pool[Math.floor(Math.random() * pool.length)] : '';
+    });
+    return o;
+  }, []);
+  const names = chosen.map((c) => c.name);
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Choose Difficulty" onBack={onBack} />
+      <ScrollView contentContainerStyle={{ padding: 16 }}>
+        <Text style={[s.sub, { textAlign: 'center', marginBottom: 12 }]} numberOfLines={2}>{names.slice(0, 3).join(', ')}{names.length > 3 ? ` +${names.length - 3} more` : ''}</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+          {REVERSE_LEVELS.map((l, i) => {
+            const on = level === l.id;
+            const n = count(l.id);
+            return (
+              <PopIn key={l.id} delay={i * 80} from={0.7} style={{ width: '47.5%' }}>
+                <Bounce trigger={on} style={{ width: '100%' }}>
+                  <TouchableOpacity activeOpacity={0.85} onPress={() => onLevel(l.id)} style={[s.card, { paddingVertical: 18, paddingHorizontal: 10 }, on && s.cardOn]}>
+                    <Text style={{ fontSize: 44 }}>{l.emoji}</Text>
+                    <Text style={[s.cardName, { fontSize: 18 }]}>{l.label}</Text>
+                    <Text style={[s.sub, { fontSize: 12, textAlign: 'center' }]}>{l.note}</Text>
+                    <Text style={{ color: '#6ee7a8', fontSize: 12, fontWeight: '700', marginTop: 6 }}>{n} words</Text>
+                    {!!samples[l.id] && <Text style={{ color: '#d6d9f5', fontSize: 11, fontStyle: 'italic', marginTop: 2, textAlign: 'center' }} numberOfLines={1}>e.g. {samples[l.id]}</Text>}
+                    {on && <PopIn from={0.1} style={s.badge}><Text style={{ color: '#fff', fontWeight: '800' }}>✓</Text></PopIn>}
+                  </TouchableOpacity>
+                </Bounce>
+              </PopIn>
+            );
+          })}
+        </View>
+      </ScrollView>
+      <View style={s.footer}><Btn title="Start ›" disabled={!count(level)} onPress={onStart} /></View>
+    </View>
+  );
+}
+
+// ----- recording library
+function RevLibrary({ clips, settings, onSettings, onAdd, onRename, onRemove, onBack }) {
+  const lab = useRef(null);
+  const [playing, setPlaying] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const [rename, setRename] = useState(null);
+  const [showSet, setShowSet] = useState(false);
+  const recCount = clips.filter((c) => c.kind === 'rec').length;
+  const rec = useLabRecorder(lab, async (id) => {
+    const w = await lab.current.exportWav(id, false);
+    await onAdd([{ title: `Recording ${recCount + 1}`, kind: 'rec', dur: w.duration, b64: w.b64 }]);
+  });
+  useEffect(() => { if (lab.current) lab.current.live(settings); }, [settings]);
+  useEffect(() => { if (rec.recording) setPlaying(''); }, [rec.recording]);
+  useEffect(() => () => { try { if (lab.current) lab.current.stop(); } catch (e) {} }, []);
+  useBack(() => { onBack(); return true; });
+
+  const play = async (clip, reverse) => {
+    const key = `${clip.id}:${reverse ? 1 : 0}`;
+    if (playing === key) { lab.current.stop(); setPlaying(''); return; }
+    setBusyId(clip.id);
+    try {
+      await lab.current.ensure(clip.id, revFileOf(clip).uri);
+      setPlaying(key);
+      lab.current.play(clip.id, reverse, settings);
+    } catch (e) { Alert.alert('Could not play it', String((e && e.message) || e)); }
+    setBusyId('');
+  };
+  const share = (clip) => Alert.alert(`Share "${clip.title}"`, 'Which version do you want to send?', [
+    { text: 'Original', onPress: () => shareClip(lab.current, clip, false).catch((e) => Alert.alert('Could not share', String((e && e.message) || e))) },
+    { text: 'Reversed', onPress: () => shareClip(lab.current, clip, true).catch((e) => Alert.alert('Could not share', String((e && e.message) || e))) },
+    { text: 'Cancel', style: 'cancel' },
+  ]);
+  const del = (clip) => Alert.alert('Delete this clip?', `"${clip.title}" will be removed from this phone.`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: () => { if (playing.indexOf(clip.id) === 0) { lab.current.stop(); setPlaying(''); } onRemove(clip.id); } },
+  ]);
+  const kindLabel = { word: '🎯 Word', copy: '🦜 Copy', rec: '🎙 Recording' };
+  const act = (label, color, on, onPress, disabled) => (
+    <TouchableOpacity activeOpacity={0.8} disabled={disabled} onPress={onPress} style={{ flex: 1, backgroundColor: on ? color : '#262a4d', borderRadius: 12, paddingVertical: 10, alignItems: 'center', opacity: disabled ? 0.5 : 1, borderWidth: 1, borderColor: color }}>
+      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{label}</Text>
+    </TouchableOpacity>
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Recording Library" onBack={onBack} right={<TouchableOpacity onPress={() => setShowSet(true)} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}><Text style={{ fontSize: 22 }}>⚙️</Text></TouchableOpacity>} />
+      {clips.length === 0 ? (
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 30 }}>
+          <Bob amount={6}><Text style={{ fontSize: 70 }}>📼</Text></Bob>
+          <Text style={[s.title, { marginTop: 12 }]}>No recordings yet</Text>
+          <Text style={[s.sub, { textAlign: 'center', marginTop: 6, lineHeight: 21 }]}>Record a clip below, or tap "Save to recording library" at the end of a Reverse round.</Text>
+        </View>
+      ) : (
+        <FlatList data={clips} keyExtractor={(c) => c.id} contentContainerStyle={{ padding: 14, paddingBottom: 8 }}
+          renderItem={({ item: c, index }) => {
+            const pf = playing === `${c.id}:0`;
+            const pr = playing === `${c.id}:1`;
+            return (
+              <FadeUp delay={Math.min(index, 8) * 50} dy={16} style={{ alignItems: 'stretch' }}>
+                <View style={{ backgroundColor: '#1e2140', borderRadius: 18, padding: 12, marginBottom: 10, borderWidth: 2, borderColor: pf || pr ? '#3ddc97' : 'transparent' }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[s.rowText, { fontSize: 17 }]} numberOfLines={1}>{c.title}</Text>
+                      <Text style={s.sub}>{kindLabel[c.kind] || '🎙 Recording'} · {fmtDur(c.dur)} · {fmtAt(c.at)}</Text>
+                    </View>
+                    <Eq on={pf || pr} />
+                    <TouchableOpacity onPress={() => setRename({ id: c.id, title: c.title })} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}><Text style={{ fontSize: 19 }}>✏️</Text></TouchableOpacity>
+                    <TouchableOpacity onPress={() => del(c)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}><Text style={{ fontSize: 19 }}>🗑️</Text></TouchableOpacity>
+                  </View>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                    {act(pf ? '⏹ Stop' : '▶ Play', '#2f8f83', pf, () => play(c, false), busyId === c.id)}
+                    {act(pr ? '⏹ Stop' : '⏪ Reverse', '#e0952b', pr, () => play(c, true), busyId === c.id)}
+                    {act('📤 Share', '#3a6fd8', false, () => share(c), false)}
+                  </View>
+                </View>
+              </FadeUp>
+            );
+          }} />
+      )}
+      <View style={[s.footer, { alignItems: 'center' }]}>
+        <TouchableOpacity activeOpacity={0.85} disabled={rec.busy} onPress={() => rec.toggle('new', 15000)}
+          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, alignSelf: 'stretch', borderRadius: 16, paddingVertical: 14, backgroundColor: rec.recording ? '#d63a4a' : '#3a3f78', opacity: rec.busy ? 0.5 : 1 }}>
+          <Text style={{ fontSize: 22 }}>{rec.recording ? '⏹' : '🎙'}</Text>
+          <Text style={s.btnText}>{rec.busy ? 'Saving…' : rec.recording ? 'Recording… tap to stop and save' : 'Record a new clip'}</Text>
+        </TouchableOpacity>
+      </View>
+      <Modal visible={!!rename} transparent animationType="fade" onRequestClose={() => setRename(null)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.65)', justifyContent: 'center', padding: 24 }}>
+          <View style={{ backgroundColor: '#1a1d38', borderRadius: 18, padding: 16 }}>
+            <Text style={[s.title, { marginBottom: 10 }]}>Rename clip</Text>
+            <TextInput value={rename ? rename.title : ''} onChangeText={(t) => setRename((r) => ({ ...r, title: t }))} autoFocus maxLength={40}
+              style={{ backgroundColor: '#262a4d', color: '#fff', borderRadius: 12, padding: 12, fontSize: 16 }} placeholderTextColor="#7f83a8" placeholder="Clip name" />
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+              <Btn title="Cancel" kind="ghost" sfx="deny" onPress={() => setRename(null)} style={{ flex: 1 }} />
+              <Btn title="Save" onPress={() => { if (rename && rename.title.trim()) onRename(rename.id, rename.title.trim()); setRename(null); }} style={{ flex: 1 }} />
+            </View>
+          </View>
+        </View>
+      </Modal>
+      <SettingsModal visible={showSet} onClose={() => setShowSet(false)} set={settings} onChange={onSettings} />
+      <AudioLab ref={lab} onEnded={() => setPlaying('')} />
     </View>
   );
 }
@@ -3605,7 +4205,7 @@ const GUIDES = {
       { icon: '🔁', title: 'The big idea', body: 'One player says a secret word. The phone plays it backwards. The player copies the strange sounds, and the phone flips the copy around — can the group guess the original word?',
         bullets: ['One speaker, everyone else guesses', 'Works with 2 players or a whole room'],
         tip: 'The first time, allow microphone access when your phone asks.' },
-      { icon: '🏷️', title: 'Pick a category', body: 'Tap Reverse Game, pick a difficulty (Easy 1–2 syllables, Medium 3–4, Hard 5–8, or Mixed) and choose one or more categories — film directors, athletes, singers, actors, movies, food and more. A random word is chosen for you.' },
+      { icon: '🏷️', title: 'Pick categories and difficulty', body: 'Tap Reverse Game, then Play. Choose one or more categories (singers, actors, movies, food, games, brands, cartoons and more), then pick a difficulty on the next page: Easy (1–2 syllables), Medium (3–4), Hard (5–8) or Mixed. A random, popular word is chosen for you.' },
       { icon: '🎙️', title: 'Step 1 · Say the word', body: 'Only the speaker looks at the screen.',
         bullets: ['Tap to show the word', 'Tap the microphone, say the word clearly, tap again to stop (it stops by itself after 7 seconds)', 'Not happy? Tap the microphone and record again'],
         tip: 'Everyone else: look away and cover your ears!' },
@@ -3615,6 +4215,9 @@ const GUIDES = {
         bullets: ['You can replay the backwards sound before recording', 'Sound silly on purpose — it works better!'] },
       { icon: '🎧', title: 'Step 4 · Guess!', body: 'Your copy is played backwards again, which should sound like the real word.',
         bullets: ['The group listens (play it again as often as needed)', 'Shout out your guesses', 'Tap Reveal the word, then compare the original and the backwards versions'] },
+      { icon: '📼', title: 'Recording library and settings', body: 'Keep your best clips and tune how they sound.',
+        bullets: ['At the end of a round tap "Save to recording library"', 'In the library you can play, reverse, rename, delete and share any clip (as a .wav file)', 'Record a brand new clip any time with "Record a new clip"', 'Settings: pitch, volume and loop playback. They also work from the ⚙️ button during a round'],
+        tip: 'Share the reversed version in a chat and let your friends guess the word!' },
       { icon: '💡', title: 'Tips & house rules', body: 'Get the best results.',
         bullets: ['Play in a quiet room and hold the phone close to your mouth', 'Turn the volume up for the group', 'Scoring idea: 3 points if guessed after the first play, 2 after the second, 1 after that', 'Take turns being the speaker'] },
     ],
@@ -3743,6 +4346,7 @@ function Guide({ roles, onBack }) {
 
 /* ---------- game (moderator) ---------- */
 function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onRematch, onAward }) {
+  useBack(() => { Alert.alert('End game?', 'Return to the main menu?', [{ text: 'Cancel', style: 'cancel' }, { text: 'End', style: 'destructive', onPress: onExit }]); return true; });
   useKeepAwake();
   const sn = snap || {};   // saved state when the app was restored after the phone slept / the app was closed
   const villagerRole = (roles || []).find((r) => r.id === 'villager') || DEFAULT_ROLES[0];

@@ -19,7 +19,8 @@
           "microphonePermission": "Allow Anaxios to use the microphone for the Reverse game."
         }
       ],
-      "@react-native-google-signin/google-signin"
+      "@react-native-google-signin/google-signin",
+      "expo-sharing"
     ],
     "android": {
       "package": "com.andrywinx.anaxios",

@@ -173,8 +173,8 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       await Promise.resolve(storage.removeItem ? storage.removeItem(AUTH_KEY) : storage.setItem(AUTH_KEY, '')).catch(() => {});
     },
     async profile() { const my = await me(); return (await get(`profiles/${my}`)) || null; },
-    async leaderboard() {
-      const o = await get('profiles', 'orderBy=%22rating%22&limitToLast=10');
+    async leaderboard(limit = 10) {
+      const o = await get('profiles', `orderBy=%22rating%22&limitToLast=${Math.max(1, Math.min(1000, limit | 0))}`);
       return o ? Object.keys(o).map((uid) => ({ uid, ...o[uid] })).sort((a, b) => (b.rating || 0) - (a.rating || 0)) : [];
     },
     // each phone adds its OWN points once per finished round

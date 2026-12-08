@@ -361,3 +361,18 @@ Play on several phones: the host creates a lobby, shares the 5-letter code, play
 - Lobby: Players / Settings segments (no long scrolling), compact invite card, pinned Start button, joiners see live settings.
 - Game: role reveal flip, phase splash (Night / Day / Vote), animated day/night background with stars and moon, timer bar, player strip, inline day chat with quick phrases, ready counters ("5/8 done") for the host, host sheet, animated vote tally and game-over screen.
 - Fix: Werewolf lobbies no longer touch Impostor category settings.
+
+
+## Update 22 - Reverse game redesign, library, settings, swipe-back
+- Reverse menu: Play, Recording library, Settings. Difficulty is now its own page after the categories.
+- Popular word lists (singers, actors, movies, food, animals, places, video games, brands and apps, cartoons and anime, athletes, directors, objects).
+- Recording library: play, reverse, rename, delete and share (.wav) clips. Save a round's word and copy at the end of a round, or record a new clip.
+- Settings: pitch, volume and loop playback (saved on the phone, also available from the gear button in a round).
+- Android back button / swipe-back now goes one screen back instead of closing the app. On the main menu swipe twice to exit. Games ask before leaving.
+- New packages: run `npx expo install expo-file-system expo-sharing` before building.
+
+## Update 23 - Ranks, leaderboard, library playback fix
+- New rank tiers with artwork (`assets/ranks/`): Gullible 0, Bystander 100, Skeptic 200, Observant 300, Deceiver 400, Schemer 500, Manipulator 600, Conspirator 700, Mastermind 800, Oracle 900+.
+- Leaderboard page (Home and Account): your rank at the top, search by name, top 500 players. Ties share a rank.
+- Account button no longer has an icon; the Account page lists all rank tiers.
+- Fix: recording library clips could not be played. Clips are now saved as real audio bytes. Clips saved with update 22 are damaged: delete them and save again.
