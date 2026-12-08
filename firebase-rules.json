@@ -24,14 +24,14 @@
         "chat": {
           ".read": "auth != null && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()",
           "$id": {
-            ".write": "auth != null && !data.exists() && newData.child('uid').val() === auth.uid && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+            ".write": "auth != null && !data.exists() && newData.child('uid').val() === auth.uid && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists() && !root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists() && (!root.child('lobbies/' + $code + '/ww').exists() || root.child('lobbies/' + $code + '/ww/chatOpen').val() === true) && !root.child('lobbies/' + $code + '/ww/silenced/' + auth.uid).exists()"
           }
         },
         "inbox": {
           "$uid": {
             ".read": "auth != null && auth.uid === $uid",
             "$id": {
-              ".write": "auth != null && !data.exists() && newData.child('from').val() === auth.uid && (newData.child('to').val() === $uid || newData.child('from').val() === $uid) && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+              ".write": "auth != null && !data.exists() && newData.child('from').val() === auth.uid && (newData.child('to').val() === $uid || newData.child('from').val() === $uid) && newData.child('text').isString() && newData.child('text').val().length <= 300 && root.child('lobbies/' + $code + '/players/' + auth.uid).exists() && !root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists() && (!root.child('lobbies/' + $code + '/ww').exists() || root.child('lobbies/' + $code + '/ww/chatOpen').val() === true) && !root.child('lobbies/' + $code + '/ww/silenced/' + auth.uid).exists()"
             }
           }
         },
@@ -39,6 +39,50 @@
           ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid",
           "$id": {
             ".write": "auth != null && !data.exists() && newData.child('by').val() === auth.uid"
+          }
+        },
+        "ww": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+        },
+        "prompts": {
+          "$uid": {
+            ".read": "auth != null && auth.uid === $uid"
+          }
+        },
+        "actions": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid",
+          "$n": {
+            "$uid": {
+              ".write": "auth != null && auth.uid === $uid && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+            }
+          }
+        },
+        "votes": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid",
+          "$n": {
+            "$uid": {
+              ".write": "auth != null && auth.uid === $uid && root.child('lobbies/' + $code + '/players/' + auth.uid).exists()"
+            }
+          }
+        },
+        "notes": {
+          "$uid": {
+            ".read": "auth != null && (auth.uid === $uid || root.child('lobbies/' + $code + '/ww/dead/' + $uid).exists() || root.child('lobbies/' + $code + '/ww/over').exists())",
+            ".write": "auth != null && auth.uid === $uid && root.child('lobbies/' + $code + '/players/' + auth.uid).exists() && !root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists() && newData.child('text').isString() && newData.child('text').val().length <= 1000"
+          }
+        },
+        "teamchat": {
+          "$key": {
+            ".read": "auth != null && root.child('lobbies/' + $code + '/private/' + auth.uid + '/chatKey').val() === $key",
+            "$id": {
+              ".write": "auth != null && !data.exists() && newData.child('text').isString() && newData.child('text').val().length <= 300 && newData.child('uid').val() === auth.uid && root.child('lobbies/' + $code + '/private/' + auth.uid + '/chatKey').val() === $key && !root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists()"
+            }
+          }
+        },
+        "graveyard": {
+          ".read": "auth != null && root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists()",
+          "$id": {
+            ".write": "auth != null && !data.exists() && newData.child('text').isString() && newData.child('text').val().length <= 300 && newData.child('uid').val() === auth.uid && root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists()"
           }
         }
       }

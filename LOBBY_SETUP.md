@@ -49,3 +49,9 @@ Notes
 - Ratings: each phone adds its own points after a round (+10 for the town, +25 for impostors that got away), at most +50 per update, never down. A determined player could still cheat; for a cheat-proof rating you would need server code (Firebase Cloud Functions, paid plan).
 - Account deletion is in the app (Lobby Mode → Delete my account). Add a web page or e-mail for deletion requests in Play Console → App content → Data safety → *Data deletion*; the updated `privacy-policy.html` explains it.
 - If sign-in fails with "DEVELOPER_ERROR", the SHA-1 or package name in Firebase does not match the APK you installed.
+
+
+## Update: online Werewolf, notes and team chat
+- **Re-publish `firebase-rules.json`** (Realtime Database → Rules → paste → Publish). It adds the Werewolf nodes (`ww`, `prompts`, `actions`, `votes`, `notes`, `teamchat`, `graveyard`). Without it, online Werewolf will not work (Impostor keeps working).
+- Notes are readable only by their owner until that player dies (then by everyone in the lobby), and are frozen at death.
+- The host's phone runs the game. If the host closes the app the game pauses and resumes when they re-open the lobby.

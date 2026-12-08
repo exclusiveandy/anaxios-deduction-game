@@ -188,13 +188,13 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       await patch(q(code, `players/${my}`), { rating: next.rating, games: next.games }).catch(() => {});
       return next.rating;
     },
-    async createLobby(name, settings) {
+    async createLobby(name, settings, game = 'impostor') {
       const my = await me();
       for (let i = 0; i < 6; i++) {
         const code = makeCode();
         const exists = await get(q(code, 'meta'));
         if (exists) continue;
-        await put(q(code, 'meta'), { hostUid: my, state: 'lobby', game: 'impostor', round: 0, settings, createdAt: SV });
+        await put(q(code, 'meta'), { hostUid: my, state: 'lobby', game: game === 'werewolf' ? 'werewolf' : 'impostor', round: 0, settings, createdAt: SV });
         await put(q(code, `players/${my}`), await playerRecord(name));
         await heartbeat(code).catch(() => {});
         return code;
@@ -230,7 +230,14 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
         get(q(code, `private/${my}`)).catch((e) => { if (e.denied) return null; throw e; }),
       ]);
       const list = players ? Object.keys(players).map((uid) => ({ uid, ...players[uid] })).sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0)) : [];
-      return { meta, players: list, mine, me: my };
+      let ww = null; let prompt = null;
+      if (meta && meta.game === 'werewolf' && meta.state !== 'lobby') {   // Werewolf: the public game state + my own night prompt
+        [ww, prompt] = await Promise.all([
+          get(q(code, 'ww')).catch((e) => { if (e.denied) return null; throw e; }),
+          get(q(code, `prompts/${my}`)).catch((e) => { if (e.denied) return null; throw e; }),
+        ]);
+      }
+      return { meta, players: list, mine, me: my, ww, prompt };
     },
     setSettings: (code, settings) => put(q(code, 'meta/settings'), settings),
     // host: write every player's secret card, then open the round
@@ -255,7 +262,38 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       });
       return patch(q(code, ''), { 'meta/state': 'revealed', 'meta/result': { ...secret.result, winner: winner === 'impostors' ? 'impostors' : 'town', gains } });
     },
-    backToLobby: (code) => patch(q(code, ''), { 'meta/state': 'lobby', 'meta/result': null, private: null, hostSecret: null }),
+    backToLobby: (code) => patch(q(code, ''), { 'meta/state': 'lobby', 'meta/result': null, private: null, hostSecret: null, ww: null, prompts: null, actions: null, votes: null, teamchat: null, graveyard: null, notes: null }),
+    // ---- online Werewolf. The host's phone runs the game and publishes what each player may see.
+    // d = { roleDefs, cards: {uid: card}, prompts: {uid: prompt}, pub, state }
+    async wwBegin(code, round, d) {
+      const cards = {};
+      Object.keys(d.cards).forEach((uid) => { cards[uid] = { ...d.cards[uid], round }; });
+      return patch(q(code, ''), {
+        private: cards, prompts: d.prompts || null, ww: { ...d.pub, roleDefs: d.roleDefs }, hostSecret: { round, state: d.state },
+        actions: null, votes: null, teamchat: null, graveyard: null, notes: null,
+        'meta/state': 'playing', 'meta/round': round, 'meta/result': null, 'meta/info': null,
+      });
+    },
+    wwPublish: (code, paths) => patch(q(code, ''), paths),            // multi-path update (host only)
+    wwHostState: (code) => get(q(code, 'hostSecret/state')),
+    wwSubmissions: (code, kind, n) => get(q(code, `${kind}/${n}`)),     // host: 'actions' or 'votes'
+    async wwFinish(code, over, roles) {
+      return patch(q(code, ''), { 'meta/state': 'revealed', 'meta/result': { ww: true, kind: over.kind, text: over.text, gains: over.gains, roles }, prompts: null });
+    },
+    async submitAction(code, night, picks, second) { const my = await me(); return put(q(code, `actions/${night}/${my}`), { picks: (picks || []).slice(0, 4), ...(second ? { second: second.slice(0, 2) } : {}), ts: SV }); },
+    async submitVote(code, day, target) { const my = await me(); return put(q(code, `votes/${day}/${my}`), { target: String(target || 'skip'), ts: SV }); },
+    // my notes ("will"): other players can read it only after I die
+    async saveNote(code, text) { const my = await me(); return put(q(code, `notes/${my}`), { text: String(text || '').slice(0, 1000), ts: SV }); },
+    async getNote(code, uid) { try { return await get(q(code, `notes/${uid}`)); } catch (e) { if (e.denied) return null; throw e; } },
+    async sendGroup(code, kind, key, name, text) {   // kind: 'teamchat' (key = role id) | 'graveyard'
+      const my = await me();
+      const t = cleanText(text);
+      if (!t) return null;
+      return post(q(code, kind === 'teamchat' ? `teamchat/${key}` : 'graveyard'), { uid: my, name: cleanName(name), text: t, ts: SV });
+    },
+    async getGroup(code, kind, key) {
+      try { return toList(await get(q(code, kind === 'teamchat' ? `teamchat/${key}` : 'graveyard'), LAST)); } catch (e) { if (e.denied) return []; throw e; }
+    },
     async kick(code, uid) {
       await patch(q(code, ''), { [`meta/kicked/${uid}`]: true, [`players/${uid}`]: null, [`private/${uid}`]: null });
     },

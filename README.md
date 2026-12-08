@@ -338,10 +338,26 @@ Add your preferred license here.
 
 ## Lobby Mode (online play)
 
-Play on several phones: the host creates a lobby, shares the 5-letter code, players join, and each player sees their own secret card on their own phone. Includes a lobby chat, private whispers, report and block, and host controls (remove a player, +1 minute, reveal). Impostor is available now; online Werewolf and the "will" notes are the next stage.
+Play on several phones: the host creates a lobby, shares the 5-letter code, players join, and each player sees their own secret card on their own phone. Includes a lobby chat, private whispers, report and block, and host controls (remove a player, +1 minute, reveal). Both **Werewolf** and **Impostor** work online. On the Home screen, tap *Werewolf Game* or *Impostor Game* and choose **Moderator mode** (one phone) or **Lobby mode** (everybody on their own phone). The **Account** page (Home → 👤 Account) shows your rank, stats, Google sign-in, the leaderboard and account deletion.
+
+**Online Werewolf:** the host's phone is the game master (no human moderator). The host picks the role counts and timers; roles are dealt randomly and each player sees their own role privately. Each night every player with a power gets a private prompt (players whose power is unavailable get a look-alike prompt, so nobody can tell who is dead or used up). Then day discussion, a vote, and so on until a team wins. Extras: **📝 Notes** (your private notes — they become your *will* and everyone can read them after you die), **🤫 Whispers** (day only, not for the dead or the silenced), **🐺 Pack chat** for villain teammates, **👻 Ghost chat** for the dead, dawn recap, vote tally, host buttons (+30 s, skip phase), and rating points for winners. The host's phone must stay open during the game.
 
 **Setup:** follow `LOBBY_SETUP.md` (free Firebase project, paste two values into `firebaseConfig.js`, publish `firebase-rules.json`).
 
 **Google Play Data safety form** (Policy → App content → Data safety) must now say the app collects: *Personal info → Name* (display name), *App activity / Messages → In-app messages* (chat), *Device or other IDs → User ID* (anonymous Firebase ID). Mark them as collected, processed by a service provider (Firebase), not shared for advertising, encrypted in transit, and deletable on request. Because the app has chat, also complete the *User-generated content* declaration (the app has report and block). Upload the updated `privacy-policy.html`.
 
 **Ratings and Google accounts:** guests get an online rating tied to their phone; "Sign in with Google" links it to a Google account so it follows the player. After each round the host chooses who won (impostors caught / got away) and every phone adds its own points. A leaderboard shows the top 10. Account deletion is in the app. Setup steps are in `LOBBY_SETUP.md` (section "Google accounts and ratings"). For the Data safety form also declare *Personal info → Email address* (only if Google sign-in is used) and mark that users can request deletion.
+
+
+## Wendigo and Skinwalker (new villain roles)
+- Werewolves, Wendigos and Skinwalkers wake up **together** at night and share **one kill** per night (moderator mode and online lobby).
+- **Skinwalker:** if the Seer checks them, they look like a Townie.
+- **Wendigo:** also kidnaps one player each night; that player cannot talk during the next day.
+- They appear right after the Werewolf in Available Roles and in the role pickers. Pictures: `assets/roles/wendigo.png` and `assets/roles/skinwalker.png`.
+- Online lobby: re-publish `firebase-rules.json` (the silenced check changed).
+
+
+## Update 21 - Online lobby redesign
+- Lobby: Players / Settings segments (no long scrolling), compact invite card, pinned Start button, joiners see live settings.
+- Game: role reveal flip, phase splash (Night / Day / Vote), animated day/night background with stars and moon, timer bar, player strip, inline day chat with quick phrases, ready counters ("5/8 done") for the host, host sheet, animated vote tally and game-over screen.
+- Fix: Werewolf lobbies no longer touch Impostor category settings.

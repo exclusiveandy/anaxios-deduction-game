@@ -72,7 +72,7 @@ configure for the App:</p>
   <tr><th>Data</th><th>Why it is used</th><th>How long it is kept</th></tr>
   <tr><td>The display name you type (it does not need to be your real name)</td><td>To show who is in the lobby</td><td>Until the host closes the lobby or you leave</td></tr>
   <tr><td>An anonymous random user ID created by Firebase Authentication (no e-mail, phone number or password)</td><td>To tell players apart and keep each player's secret card private</td><td>Kept on your phone; the anonymous ID may remain in Firebase until the App owner deletes it</td></tr>
-  <tr><td>Lobby chat messages and private whispers</td><td>To let players talk during the game</td><td>Deleted when the host closes the lobby</td></tr>
+  <tr><td>Lobby chat, private whispers, team/ghost chat and in-game notes</td><td>To let players talk during the game</td><td>Deleted when the host closes the lobby</td></tr>
   <tr><td>Game state (lobby code, settings, each player's secret role and word, results)</td><td>To run the game on several phones</td><td>Deleted when the host closes the lobby</td></tr>
   <tr><td>Your online profile: display name, rating points, number of games and wins</td><td>To show ratings in lobbies and a public leaderboard</td><td>Until you delete your account in the App</td></tr>
   <tr><td>If you choose “Sign in with Google”: your Google account e-mail address and name, handled by Firebase Authentication</td><td>To link your rating to your account so it works on any phone</td><td>Until you delete your account in the App</td></tr>
@@ -80,7 +80,7 @@ configure for the App:</p>
 </table>
 <p>Other players in the same lobby can see your display name and the chat messages you send in the lobby chat. A private whisper
 can be read only by you and the person you sent it to. You can block a player (this hides their messages on your phone) or report
-a message. The host can remove a player from a lobby. Do not share personal or sensitive information in chat.</p>
+a message. The host can remove a player from a lobby. In online Werewolf, the notes you write are private until your character dies, after which the other players in that lobby can read them. Do not share personal or sensitive information in chat or notes.</p>
 <p>Your display name and rating are visible to other users of Lobby Mode, including on the leaderboard. Your e-mail address is
 used only for sign-in and is not shown to other players. Signing in with Google is optional; without it you play as an anonymous guest.</p>
 <p><strong>Deleting your account:</strong> open Lobby Mode and tap “Delete my account”. This permanently deletes your profile, rating
