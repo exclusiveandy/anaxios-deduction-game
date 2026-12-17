@@ -1,0 +1,18 @@
+{
+  "name": "Anaxios - Deduction Game",
+  "short_name": "Anaxios",
+  "start_url": "/anaxios-deduction-game/",
+  "scope": "/anaxios-deduction-game/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#14162b",
+  "theme_color": "#14162b",
+  "icons": [
+    {
+      "src": "/anaxios-deduction-game/apple-touch-icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
