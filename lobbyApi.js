@@ -15,6 +15,11 @@ export const cleanName = (t) => String(t || '').replace(/\s+/g, ' ').trim().slic
 // rating points: the winning side gets points (impostors have the harder job, so they get more)
 export const GAIN_TOWN = 10;
 export const GAIN_IMPOSTOR = 25;
+// in-game coins (earned by playing, spent in the character shop)
+export const WELCOME_COINS = 100;
+export const COINS_PER_GAME = 15;
+export const COINS_PER_WIN = 25;
+export const cleanId = (t) => String(t || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
 export const cleanText = (t) => String(t || '').replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
 const q = (code, path) => `lobbies/${code}${path ? '/' + path : ''}`;
 const LAST = 'orderBy=%22%24key%22&limitToLast=60';
@@ -130,13 +135,14 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
     const my = await me();
     const cur = await get(`profiles/${my}`).catch(() => null);
     const n = cleanName(name);
-    if (!cur) { const fresh = { name: n, rating: 0, games: 0, wins: 0 }; await put(`profiles/${my}`, fresh).catch(() => {}); return fresh; }
+    if (!cur) { const fresh = { name: n, rating: 0, games: 0, wins: 0, coins: WELCOME_COINS }; await put(`profiles/${my}`, fresh).catch(() => {}); return fresh; }
     if (n && cur.name !== n) await patch(`profiles/${my}`, { name: n }).catch(() => {});
     return { ...cur, name: n || cur.name };
   };
   const playerRecord = async (name) => {
     const prof = await ensureProfile(name);
-    return { name: cleanName(name), rating: prof.rating || 0, games: prof.games || 0, joinedAt: SV, seen: SV };
+    const av = prof.avatar && prof.avatar.h ? { h: cleanId(prof.avatar.h), o: cleanId(prof.avatar.o), ...(prof.avatar.g ? { g: cleanId(prof.avatar.g) } : {}) } : null;
+    return { name: cleanName(name), rating: prof.rating || 0, games: prof.games || 0, ...(av ? { av } : {}), joinedAt: SV, seen: SV };
   };
 
   return {
@@ -173,6 +179,32 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       await Promise.resolve(storage.removeItem ? storage.removeItem(AUTH_KEY) : storage.setItem(AUTH_KEY, '')).catch(() => {});
     },
     async profile() { const my = await me(); return (await get(`profiles/${my}`)) || null; },
+    // ---- wardrobe & shop. Everything lives in my own profile: coins, owned items { id: true }, the look I wear { h: face, o: outfit, g: headgear }
+    async wardrobe() {
+      const my = await me();
+      const p = (await get(`profiles/${my}`)) || null;
+      if (!p) return { coins: WELCOME_COINS, owned: {}, avatar: null };
+      if (p.coins === undefined) { await patch(`profiles/${my}`, { coins: WELCOME_COINS }).catch(() => {}); p.coins = WELCOME_COINS; }   // welcome gift for older profiles
+      return { coins: p.coins, owned: p.owned || {}, avatar: p.avatar || null };
+    },
+    async buyItem(id, price) {
+      const my = await me();
+      const iid = cleanId(id);
+      const p = (await get(`profiles/${my}`)) || {};
+      const coins = p.coins === undefined ? WELCOME_COINS : p.coins;
+      if ((p.owned || {})[iid]) return { coins, owned: p.owned };
+      if (coins < price) throw new Error('Not enough coins');
+      const owned = { ...(p.owned || {}), [iid]: true };
+      await patch(`profiles/${my}`, { coins: coins - price, owned });
+      return { coins: coins - price, owned };
+    },
+    async equip(head, outfit, code, gear) {
+      const my = await me();
+      const avatar = { h: cleanId(head), o: cleanId(outfit), g: cleanId(gear) || 'none' };
+      await patch(`profiles/${my}`, { avatar });
+      if (code) await patch(q(code, `players/${my}`), { av: avatar }).catch(() => {});
+      return avatar;
+    },
     async leaderboard(limit = 10) {
       const o = await get('profiles', `orderBy=%22rating%22&limitToLast=${Math.max(1, Math.min(1000, limit | 0))}`);
       return o ? Object.keys(o).map((uid) => ({ uid, ...o[uid] })).sort((a, b) => (b.rating || 0) - (a.rating || 0)) : [];
@@ -183,7 +215,8 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       const key = `${code}:${round}`;
       const p = (await get(`profiles/${my}`)) || { name: '', rating: 0, games: 0, wins: 0 };
       if (p.lastKey === key) return p.rating || 0;
-      const next = { ...p, rating: (p.rating || 0) + (entry.pts || 0), games: (p.games || 0) + 1, wins: (p.wins || 0) + (entry.won ? 1 : 0), lastKey: key };
+      const base = p.coins === undefined ? WELCOME_COINS : p.coins;
+      const next = { ...p, rating: (p.rating || 0) + (entry.pts || 0), games: (p.games || 0) + 1, wins: (p.wins || 0) + (entry.won ? 1 : 0), coins: base + COINS_PER_GAME + (entry.won ? COINS_PER_WIN : 0), lastKey: key };
       await put(`profiles/${my}`, next);
       await patch(q(code, `players/${my}`), { rating: next.rating, games: next.games }).catch(() => {});
       return next.rating;
@@ -217,6 +250,7 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       await heartbeat(code).catch(() => {});
       return { code, meta };
     },
+    async setVersion(code, ver) { const my = await me(); return patch(q(code, `players/${my}`), { ver: Number(ver) || 0 }); },   // which app update this phone runs (shown in the lobby)
     async leave(code, isHost) {
       const my = await me();
       if (isHost) return del(q(code, ''));   // the host leaving closes the lobby for everybody
@@ -262,7 +296,7 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       });
       return patch(q(code, ''), { 'meta/state': 'revealed', 'meta/result': { ...secret.result, winner: winner === 'impostors' ? 'impostors' : 'town', gains } });
     },
-    backToLobby: (code) => patch(q(code, ''), { 'meta/state': 'lobby', 'meta/result': null, private: null, hostSecret: null, ww: null, prompts: null, actions: null, votes: null, teamchat: null, graveyard: null, notes: null }),
+    backToLobby: (code) => patch(q(code, ''), { 'meta/state': 'lobby', 'meta/result': null, private: null, hostSecret: null, ww: null, prompts: null, actions: null, votes: null, trial: null, teamchat: null, graveyard: null, notes: null }),
     // ---- online Werewolf. The host's phone runs the game and publishes what each player may see.
     // d = { roleDefs, cards: {uid: card}, prompts: {uid: prompt}, pub, state }
     async wwBegin(code, round, d) {
@@ -270,7 +304,7 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       Object.keys(d.cards).forEach((uid) => { cards[uid] = { ...d.cards[uid], round }; });
       return patch(q(code, ''), {
         private: cards, prompts: d.prompts || null, ww: { ...d.pub, roleDefs: d.roleDefs }, hostSecret: { round, state: d.state },
-        actions: null, votes: null, teamchat: null, graveyard: null, notes: null,
+        actions: null, votes: null, trial: null, teamchat: null, graveyard: null, notes: null,
         'meta/state': 'playing', 'meta/round': round, 'meta/result': null, 'meta/info': null,
       });
     },
@@ -281,6 +315,7 @@ export function createLobbyApi({ config, storage, fetchFn, now = () => Date.now(
       return patch(q(code, ''), { 'meta/state': 'revealed', 'meta/result': { ww: true, kind: over.kind, text: over.text, gains: over.gains, roles }, prompts: null });
     },
     async submitAction(code, night, picks, second) { const my = await me(); return put(q(code, `actions/${night}/${my}`), { picks: (picks || []).slice(0, 4), ...(second ? { second: second.slice(0, 2) } : {}), ts: SV }); },
+    async submitTrialVote(code, day, v) { const my = await me(); return put(q(code, `trial/${day}/${my}`), { v: v === 'lynch' ? 'lynch' : 'spare', ts: SV }); },
     async submitVote(code, day, target) { const my = await me(); return put(q(code, `votes/${day}/${my}`), { target: String(target || 'skip'), ts: SV }); },
     // my notes ("will"): other players can read it only after I die
     async saveNote(code, text) { const my = await me(); return put(q(code, `notes/${my}`), { text: String(text || '').slice(0, 1000), ts: SV }); },

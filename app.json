@@ -42,6 +42,14 @@
       "supportsTablet": true,
       "buildNumber": "3"
     },
+    "web": { 
+      "bundler": "metro", 
+      "output": "single", 
+      "favicon": "./assets/icon.png" 
+    },
+    "experiments": { 
+      "baseUrl": "/anaxios-deduction-game"
+    },
     "extra": {
       "eas": {
         "projectId": "aacbe44d-4810-416a-a491-bf62b0593f2e"

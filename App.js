@@ -12,9 +12,13 @@ import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import * as ExpoAudio from 'expo-audio';   // recording (Reverse game)
 import { File, Directory, Paths } from 'expo-file-system';   // recording library (Reverse game)
 import * as Sharing from 'expo-sharing';   // share a recording (Reverse game)
-import { WebView } from 'react-native-webview';   // reverses + plays the recordings (Reverse game)
+// reverses + plays the recordings (Reverse game). Not available in the web version, so it is only loaded on phones.
+let WebView = null;
+if (Platform.OS !== 'web') { try { WebView = require('react-native-webview').WebView; } catch (e) { WebView = null; } }
 import { IMPOSTOR_CATEGORIES } from './impostorWords';
-import { createLobbyApi, dealRound, cleanCode, cleanName, MAX_PLAYERS } from './lobbyApi';
+import { createLobbyApi, dealRound, cleanCode, cleanName, MAX_PLAYERS, COINS_PER_GAME as COIN_GAME, COINS_PER_WIN as COIN_WIN } from './lobbyApi';
+import { HEADS, OUTFITS, GEARS, lookOf, isOwned, usingArt } from './characters';
+import { createTestSession, runBots } from './testBots';
 import * as WW from './wwOnline';
 import { FIREBASE } from './firebaseConfig';
 import { REVERSE_CATEGORIES, REVERSE_LEVELS, reverseWordsFor } from './reverseWords';
@@ -32,9 +36,36 @@ const SOUND_FILES = {
   killed: require('./assets/audio/killed.wav'),     // someone is killed
   victory: require('./assets/audio/victory.wav'),   // townies win
   villain: require('./assets/audio/villain.wav'),   // villains win
+  ping: require('./assets/audio/ping.wav'),         // a new chat message from somebody else
+  whisper: require('./assets/audio/whisper.wav'),   // a new private whisper
+};
+// ---- web version: react-native-web does not implement Alert.alert, so use the browser's own dialogs
+if (Platform.OS === 'web') {
+  Alert.alert = (title, message, buttons) => {
+    const text = [title, message].filter(Boolean).join('\n\n');
+    const list = buttons && buttons.length ? buttons : [{ text: 'OK' }];
+    const run = (b) => { if (b && b.onPress) b.onPress(); };
+    if (list.length === 1) { window.alert(text); run(list[0]); return; }
+    const cancel = list.find((b) => b.style === 'cancel');
+    const act = list.filter((b) => b !== cancel);
+    if (act.length === 1) { if (window.confirm(text)) run(act[0]); else run(cancel); return; }
+    for (let k = 0; k < act.length; k++) { if (window.confirm(`${text}\n\n${act[k].text}?`)) { run(act[k]); return; } }
+    run(cancel);
+  };
+}
+// share a text: the phone's share sheet, or the browser's share / clipboard on the web
+const shareText = async (message) => {
+  if (Platform.OS !== 'web') return Share.share({ message });
+  try {
+    if (typeof navigator !== 'undefined' && navigator.share) { await navigator.share({ text: message }); return undefined; }
+    if (typeof navigator !== 'undefined' && navigator.clipboard) { await navigator.clipboard.writeText(message); window.alert('Invite copied. Paste it to your friends!'); return undefined; }
+  } catch (e) {}
+  window.prompt('Copy this invite:', message);
+  return undefined;
 };
 const Sound = {
   muted: false,
+  whisperOn: true,      // the whisper sound can be switched off so nobody notices a whisper in a group game
   wanted: false,        // should music be playing right now?
   track: 'main',        // which music track is current
   lastKilled: 0,
@@ -53,6 +84,7 @@ const Sound = {
   },
   play(name) {                       // 'proceed' | 'deny' | 'killed' | 'victory' | 'villain' | 'none'
     if (this.muted || !name || name === 'none' || !SOUND_FILES[name]) return;
+    if (name === 'whisper' && !this.whisperOn) return;
     if (name === 'killed') this.lastKilled = Date.now();
     const p = this.get(name, SOUND_FILES[name]);
     if (p) this._restart(p);
@@ -102,6 +134,9 @@ const ROLE_ASSETS = {
   bodyguard: require('./assets/roles/bodyguard.png'),
   seer: require('./assets/roles/seer.png'),
   transporter: require('./assets/roles/transporter.png'),
+  medium: require('./assets/roles/medium.png'),
+  lookout: require('./assets/roles/lookout.png'),
+  arsonist: require('./assets/roles/arsonist.png'),
   veteran: require('./assets/roles/veteran.png'),               // placeholder art
   executioner: require('./assets/roles/executioner.png'),       // placeholder art
   retributionist: require('./assets/roles/retributionist.png'), // placeholder art
@@ -110,6 +145,8 @@ const ROLE_ASSETS = {
 };
 
 /* ---------- constants & helpers ---------- */
+const APP_VERSION = '1.2';      // major.minor (app.json); the full version shown is APP_VERSION.UPDATE_NO, e.g. 1.2.34
+const UPDATE_NO = 34;          // bump with every update zip: shown in the menu and in the lobby so you can see who runs an old version
 const PLAYERS_KEY = 'ww_players_v1';
 const ROLES_KEY = 'ww_roles_v1';
 const SEED_KEY = 'ww_roles_seed_v3';
@@ -122,6 +159,7 @@ const SEED7_KEY = 'ww_roles_seed_v7';
 const SEED8_KEY = 'ww_roles_seed_v8';
 const SEED9_KEY = 'ww_roles_seed_v9';
 const SEED10_KEY = 'ww_roles_seed_v10';
+const SEED11_KEY = 'ww_roles_seed_v11';
 const PSEED2_KEY = 'ww_players_seed_v2';
 const SESSION_KEY = 'ww_session_v1';            // lets the app come back to where you were after the phone slept / the app was closed
 const SESSION_MAX_AGE = 12 * 60 * 60 * 1000;   // ...for up to 12 hours
@@ -138,7 +176,7 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 //   winOnVote = shares the win with the winning team if this player is voted out (Jester)
 //   winOnTarget = shares the win with the winning team if its random target is voted out (Executioner)
 // Rating points a player gains when their role wins (editable per role in Available Roles).
-const BASE_GAIN = { villager: 15, doctor: 15, jester: 40, avenger: 15, werewolf: 25, wendigo: 25, skinwalker: 25, police: 15, mayor: 15, hunter: 15, vampire: 10, bodyguard: 15, seer: 15, transporter: 15, veteran: 15, executioner: 30, retributionist: 15, hexer: 15 };
+const BASE_GAIN = { villager: 15, doctor: 15, jester: 40, avenger: 15, werewolf: 25, wendigo: 25, skinwalker: 25, police: 15, mayor: 15, hunter: 15, vampire: 10, bodyguard: 15, seer: 15, transporter: 15, veteran: 15, executioner: 30, retributionist: 15, hexer: 15, medium: 15, lookout: 15, arsonist: 25 };
 const OLD_GAIN = { villager: 10, doctor: 10, jester: 30, avenger: 10, werewolf: 20, police: 10, mayor: 10, hunter: 10, vampire: 8, bodyguard: 10, seer: 10, transporter: 10 };
 const OLD_ORDER = { police: 1, transporter: 2, werewolf: 3, vampire: 4, bodyguard: 5, doctor: 6, seer: 7 };
 const mk = (id, name, team, emoji, hasAction, order, targets, nightPrompt, desc, extra = {}) => ({
@@ -147,14 +185,15 @@ const mk = (id, name, team, emoji, hasAction, order, targets, nightPrompt, desc,
   ratingGain: BASE_GAIN[id] ?? 10,
   winOnVote: id === 'jester',
   winOnTarget: false, uses: 0, startNight: 1, actsWhenDead: false, selfAction: false, targetDead: false,
-  perHolder: false, onDeathKill: false,
+  perHolder: false, onDeathKill: false, canIgnite: false, selfOnce: false,
   ...extra,
 });
 const DEFAULT_ROLES = [
   mk('villager', 'Villager', 'Townie', '🧑‍🌾', false, 50, 1, '',
     'An ordinary townsperson with no special power. Find the werewolves and vote them out.'),
   mk('doctor', 'Doctor', 'Townie', '🩺', true, 9, 1, 'Doctor, wake up. Who do you want to protect tonight?',
-    'Each night, choose one player to protect from the werewolves.'),
+    'Each night, choose one player to protect from attacks. You can protect yourself only once per game.',
+    { selfOnce: true }),
   mk('jester', 'Jester', 'Neutral', '🃏', false, 50, 1, '',
     'Neutral — you are neither Townie nor Villain. You want to be voted out! If the town votes you out you win — together with whichever team wins the game.'),
   mk('avenger', 'Avenger', 'Townie', '🗡️', false, 50, 1, '',
@@ -195,6 +234,14 @@ const DEFAULT_ROLES = [
   mk('hexer', 'Hexer', 'Townie', '🧪', true, 6, 1, 'Hexer, wake up. Who do you want to hex tonight?',
     'From the second night on, choose a player to cure of vampirism. If they are a Vampire they become a Villager. Can be used twice, once per night.',
     { startNight: 2, uses: 2 }),
+  mk('arsonist', 'Arsonist', 'Villain', '🔥', true, 12, 1, 'Arsonist, wake up. Who do you want to douse tonight? Or do you want to ignite everyone you doused?',
+    'A Villain who works alone. Every night you either douse one player in gasoline, or ignite the fire and burn ALL doused players to death at once. Nobody can stop the fire.',
+    { canIgnite: true }),
+  mk('lookout', 'Lookout', 'Townie', '🔭', true, 13, 1, 'Lookout, wake up. Which player do you want to watch tonight?',
+    'Each night, choose one player to watch. You learn the names of everybody who visited that player during the night.'),
+  mk('medium', 'Medium', 'Townie', '🕯️', true, 14, 1, 'Medium, wake up. Which dead player do you want to speak with tonight?',
+    'You can talk with the dead. Online: you can read and write in the Ghosts tab at any time — the dead hear a "Medium", not who you are. In a moderator game: each night you choose a dead player, the moderator wakes them and they whisper a message to you.',
+    { targetDead: true }),
 ];
 
 // Makes roles saved by an older version of the app compatible (adds the new fields).
@@ -307,7 +354,9 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
   const picks = (rid) => (stepOf(rid) ? (actions[rid] || []).filter((x) => x !== 'none') : []);
   // Hunters keep their position: the n-th entry belongs to the n-th Hunter, and 'none' means that Hunter skipped
   const hunterPicks = () => (stepOf('hunter') ? (actions.hunter || []) : []);   // a ghost step (dead / unavailable role) has no effect
-  const kill = (id, text) => { if (dead.has(id)) return; dead.add(id); events.push({ kind: 'death', text }); };
+  const notes = [];             // private messages for the players concerned (shown in their log): { ids, text }
+  const note = (ids, text) => { const l = [].concat(ids).filter(Boolean); if (l.length) notes.push({ ids: l, text }); };
+  const kill = (id, text, cause) => { if (dead.has(id)) return; dead.add(id); events.push({ kind: 'death', text }); if (cause) note(id, cause); };
   const info = (text) => events.push({ kind: 'info', text });
 
   // Transporter swaps the targets of the other roles
@@ -315,10 +364,14 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
   const swapOn = !!stepOf('transporter') && sw.length === 2;
   const swap = (id) => (!swapOn ? id : id === sw[0] ? sw[1] : id === sw[1] ? sw[0] : id);
   const tgt = (rid) => { const p = picks(rid); return p.length && p[0] !== 'self' ? swap(p[0]) : null; };
-  if (swapOn) info(`🌀 ${nm(sw[0])} and ${nm(sw[1])} were swapped.`);
+  if (swapOn) {
+    info(`🌀 ${nm(sw[0])} and ${nm(sw[1])} were swapped.`);
+    note([sw[0], sw[1]], '🌀 You were transported to a different place last night.');
+    note(stepOf('transporter').holders.map((h) => h.id), `🌀 You swapped ${nm(sw[0])} and ${nm(sw[1])}.`);
+  }
 
   // A Hunter who shot a Townie last night dies of guilt
-  A.filter((a) => a.alive && a.doomed).forEach((a) => kill(a.player.id, `🕯️ ${a.player.name} (${a.role.name}) died of guilt for shooting a Townie.`));
+  A.filter((a) => a.alive && a.doomed).forEach((a) => kill(a.player.id, `🕯️ ${a.player.name} (${a.role.name}) died of guilt for shooting a Townie.`, '🕯️ You died of guilt for shooting a Townie.'));
 
   // Veteran on alert: every visitor dies (one holder of each visiting role), and the Veteran survives attacks
   const alertVets = new Set();
@@ -332,18 +385,28 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
     if (rid === 'hunter') {   // each Hunter has their own target
       hunterPicks().forEach((raw, i) => {
         const h = st.holders[i];
-        if (raw !== 'none' && h && alertVets.has(swap(raw)) && byId(h.id).alive && !dead.has(h.id)) kill(h.id, `💀 ${h.name} (${st.role.name}) visited the alert Veteran and died.`);
+        if (raw !== 'none' && h && alertVets.has(swap(raw)) && byId(h.id).alive && !dead.has(h.id)) kill(h.id, `💀 ${h.name} (${st.role.name}) visited the alert Veteran and died.`, '💀 You visited the Veteran, who was on alert, and were shot.');
       });
       return;
     }
     const t = rid === 'retributionist' ? picks(rid)[0] : tgt(rid);
     if (!t || !alertVets.has(t)) return;
     const holders = st.holders.filter((h) => byId(h.id).alive && !dead.has(h.id));
-    if (holders.length) { const v = rnd(holders); kill(v.id, `💀 ${v.name} (${st.role.name}) visited the alert Veteran and died.`); }
+    if (holders.length) { const v = rnd(holders); kill(v.id, `💀 ${v.name} (${st.role.name}) visited the alert Veteran and died.`, '💀 You visited the Veteran, who was on alert, and were shot.'); note(stepOf('veteran').holders.map((x) => x.id), `🛡️ ${v.name} visited you and was shot.`); }
   });
 
   // Attacks: Werewolves, Hunter and the dead Avenger. The Doctor saves, the alert Veteran is immune.
-  const doc = tgt('doctor');
+  // The Doctor may protect themselves only once per game
+  let doc = tgt('doctor');
+  const docStep = stepOf('doctor');
+  if (doc && docStep && docStep.role.selfOnce) {
+    const dh = docStep.holders.find((h) => h.id === doc);
+    if (dh) {
+      const da = byId(dh.id);
+      if (da.selfHealed) { info(`🩺 ${da.player.name} (Doctor) already healed themselves once — the heal does not work.`); doc = null; }
+      else { da.selfHealed = true; info(`🩺 ${da.player.name} (Doctor) healed themselves — this can only be done once.`); }
+    }
+  }
   const guardTarget = tgt('bodyguard');
   const guard = A.find((a) => a.alive && a.role.id === 'bodyguard');
   const attack = (id, label, kind) => {
@@ -351,12 +414,18 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
     const t = byId(id);
     if (!t || !t.alive || dead.has(id)) return false;
     if (alertVets.has(id)) { info(`🛡️ The ${label} attack on ${t.player.name} failed — the Veteran was on alert.`); return false; }
-    if (doc === id) { info(`🩺 The Doctor saved ${t.player.name} from the ${label}.`); return false; }
-    if (kind === 'werewolf' && guardTarget === id && guard && !dead.has(guard.player.id)) {
-      kill(guard.player.id, `🛡️ ${guard.player.name} (Bodyguard) died protecting ${t.player.name}.`);
+    if (doc === id) {
+      info(`🩺 The Doctor saved ${t.player.name} from the ${label}.`);
+      note(id, '🩺 You were attacked last night, but you have been healed!');
+      if (docStep) note(docStep.holders.map((h) => h.id), `🩺 Your patient ${t.player.name} was attacked — you saved them.`);
       return false;
     }
-    kill(id, `💀 ${t.player.name} was killed by the ${label}.`);
+    if (kind === 'werewolf' && guardTarget === id && guard && !dead.has(guard.player.id)) {
+      kill(guard.player.id, `🛡️ ${guard.player.name} (Bodyguard) died protecting ${t.player.name}.`, `🛡️ You died protecting ${t.player.name}.`);
+      note(id, '🛡️ You were attacked last night, but a protector gave their life for you.');
+      return false;
+    }
+    kill(id, `💀 ${t.player.name} was killed by the ${label}.`, `💀 You were killed by the ${label}.`);
     return true;
   };
   attack(tgt('werewolf'), 'werewolves', 'werewolf');
@@ -370,9 +439,27 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
       if (attack(shot, 'Hunter', 'hunter') && byId(shot).role.team === 'Townie') {
         const hh = byId(holder.id);
         hh.doomed = true;
+        note(holder.id, `🕯️ You shot ${nm(shot)}, a Townie. You will die of guilt tomorrow night.`);
         info(`🕯️ ${hh.player.name} (Hunter) shot a Townie and will die next night.`);
       }
     });
+  }
+
+  // Arsonist: douse one player, or ignite and burn every doused player. A fire cannot be stopped.
+  const arsStep = stepOf('arsonist');
+  if (arsStep) {
+    const arsAlive = arsStep.holders.some((h) => byId(h.id).alive && !dead.has(h.id));
+    const arsPick = picks('arsonist')[0];
+    if (arsAlive && arsPick === 'self') {
+      const burn = A.filter((a) => a.doused && a.alive && !dead.has(a.player.id));
+      if (burn.length) { info(`🔥 The Arsonist ignited the fire!`); burn.forEach((a) => kill(a.player.id, `🔥 ${a.player.name} burned in the fire.`, '🔥 You burned to death in a fire.')); }
+      else info('🔥 The Arsonist wanted to ignite, but nobody is doused.');
+      A.forEach((a) => { a.doused = false; });
+    } else if (arsAlive && arsPick) {
+      const dt = tgt('arsonist');
+      const t = dt ? byId(dt) : null;
+      if (t && t.alive && !dead.has(dt) && !alertVets.has(dt) && !t.doused) { t.doused = true; info(`🛢️ ${t.player.name} was doused in gasoline.`); }
+    }
   }
 
   // Hexer cures a Vampire (becomes a Villager). This happens before the bite.
@@ -401,7 +488,34 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
   const retId = picks('retributionist')[0];
   if (retId) {
     const t = byId(retId);
-    if (t && !t.alive) { t.alive = true; t.votedOut = false; t.doomed = false; revived.push(retId); info(`✨ ${t.player.name} will be brought back to life.`); }
+    if (t && !t.alive) { t.alive = true; t.votedOut = false; t.doomed = false; t.doused = false; revived.push(retId); info(`✨ ${t.player.name} will be brought back to life.`); note(retId, '✨ You were brought back to life!'); if (stepOf('retributionist')) note(stepOf('retributionist').holders.map((h) => h.id), `✨ You brought ${t.player.name} back to life.`); }
+  }
+
+  // Medium: the moderator wakes the chosen dead player so they can whisper to the Medium
+  const medStep = stepOf('medium');
+  const medId = medStep ? picks('medium')[0] : null;
+  if (medId && byId(medId) && !byId(medId).alive) info(`🕯️ The Medium speaks with ${nm(medId)} (dead). Quietly wake ${nm(medId)} so they can whisper a message to the Medium.`);
+
+  // Who visited whom tonight (the Lookout sees this)
+  const visits = [];
+  steps.forEach((st) => {
+    const rid = st.role.id;
+    if (['veteran', 'medium', 'retributionist'].includes(rid) || !st.holders.length) return;
+    if (rid === 'transporter') { if (swapOn) { const by = rnd(st.holders).id; visits.push({ by, at: sw[0] }, { by, at: sw[1] }); } return; }
+    if (rid === 'hunter') { hunterPicks().forEach((raw, i) => { const h = st.holders[i]; if (raw !== 'none' && h) visits.push({ by: h.id, at: swap(raw) }); }); return; }
+    const at = tgt(rid);
+    if (at) visits.push({ by: rnd(st.holders).id, at });
+  });
+  let lookout = null;
+  const lookStep = stepOf('lookout');
+  const lookAt = lookStep ? tgt('lookout') : null;
+  if (lookAt) {
+    lookout = { target: lookAt, per: {} };
+    lookStep.holders.forEach((h) => {
+      const seen = [...new Set(visits.filter((v) => v.at === lookAt && v.by !== h.id).map((v) => nm(v.by)))].sort();
+      lookout.per[h.id] = seen;
+      info(`👁️ ${h.name} (Lookout) watched ${nm(lookAt)}: ${seen.length ? `visited by ${seen.join(', ')}` : 'nobody visited'}. Tell the Lookout.`);
+    });
   }
 
   // Powers with limited uses are used up
@@ -419,7 +533,7 @@ const resolveNight = (assignments, allSteps, actions, villagerRole) => {
   });
 
   dead.forEach((id) => { const a = byId(id); a.alive = false; a.votedOut = false; });
-  return { assignments: A, events, deaths: [...dead], revived };
+  return { assignments: A, events, deaths: [...dead], revived, lookout, notes };
 };
 
 /* ---------- animation helpers (built-in Animated API, no extra packages) ---------- */
@@ -602,10 +716,17 @@ const Header = ({ title, onBack, right }) => (
 // On Android the app draws behind the system buttons bar (back / home / recents). The safe-area insets tell us how tall it is,
 // so the whole app gets bottom padding and the bottom buttons / tabs stay tappable.
 export default function App() {
-  return (
+  const inner = (
     <SafeAreaProvider>
       <AppInner />
     </SafeAreaProvider>
+  );
+  if (Platform.OS !== 'web') return inner;
+  // web: keep the game phone-shaped and centred on wide screens
+  return (
+    <View style={{ flex: 1, backgroundColor: '#05060f', alignItems: 'center' }}>
+      <View style={{ flex: 1, width: '100%', maxWidth: 520 }}>{inner}</View>
+    </View>
   );
 }
 
@@ -624,12 +745,16 @@ function AppInner() {
   const [imp, setImp] = useState({ cats: {}, count: 1, hints: 3, seeCat: false, mins: 3, seeMates: false, deal: null });
   const seenWords = useRef(new Set());   // words already used this session (avoids repeats)
   const [lobby, setLobby] = useState(null);   // Lobby mode: { code, name }
+  const [testSess, setTestSess] = useState(null);   // Test mode session (computer players)
+  useEffect(() => { if (!testSess) return undefined; return runBots(testSess, testSess.opts); }, [testSess]);
+  const endTest = () => { setTestBackend(null); TEST.active = false; TEST.myRole = null; setTestSess(null); };
   const [lobbyGame, setLobbyGame] = useState('impostor');   // which game the lobby screen creates: 'werewolf' | 'impostor'
   const [rev, setRev] = useState({ cats: {}, level: 'easy', word: null, category: null });   // Reverse game
   const [revSet, changeRevSet] = useRevSettings();
   const revLib = useRevLib();
   const lastBack = useRef(0);
   const [lbFrom, setLbFrom] = useState('home');
+  const [chFrom, setChFrom] = useState('account');
   const seenRev = useRef(new Set());
   const [snapInit, setSnapInit] = useState(null);   // saved Werewolf-game state to restore after the app was closed / the phone slept
   const snapGetter = useRef(null);
@@ -733,6 +858,14 @@ function AppInner() {
           list = wi >= 0 ? [...list.slice(0, wi + 1), ...add, ...list.slice(wi + 1)] : [...list, ...add];
           await AsyncStorage.setItem(SEED10_KEY, '1');
         }
+        const seeded11 = await AsyncStorage.getItem(SEED11_KEY);
+        if (!seeded11) {   // one-time: add Arsonist, Lookout and Medium; the Doctor may heal himself only once
+          const have = new Set(list.map((x) => x.id));
+          ['arsonist', 'lookout', 'medium'].forEach((id) => { if (!have.has(id)) list.push(DEFAULT_ROLES.find((d) => d.id === id)); });
+          const oldDoc = 'Each night, choose one player to protect from the werewolves.';
+          list = list.map((x) => (x.builtIn && x.id === 'doctor' ? { ...x, selfOnce: true, desc: x.desc === oldDoc ? DEFAULT_ROLES.find((d) => d.id === 'doctor').desc : x.desc } : x));
+          await AsyncStorage.setItem(SEED11_KEY, '1');
+        }
         setRoles(list);
         // come back to where you were (the phone slept, or the system closed the app in the background)
         try {
@@ -743,7 +876,7 @@ function AppInner() {
               || (['imp-reveal', 'imp-play'].includes(o.screen) && !(o.imp && o.imp.deal))
               || (o.screen === 'rev-play' && !(o.rev && o.rev.word))
               || (o.screen === 'lob-room' && !(o.lobby && o.lobby.code))
-              || o.screen === 'lob-home';
+              || o.screen === 'lob-home' || o.screen === 'character' || o.screen === 'wwtest';
             if (!bad) {
               if (o.selected) setSelected(o.selected);
               if (o.counts) setCounts(o.counts);
@@ -847,7 +980,7 @@ function AppInner() {
   // Android back button / swipe-back: go one screen back instead of closing the app
   const BACKS = { library: 'home', roles: 'home', guide: 'home', account: 'home', 'ww-mode': 'home', 'imp-mode': 'home', pick: 'ww-mode', assign: 'pick',
     'imp-pick': 'imp-mode', 'imp-cat': 'imp-pick', 'imp-setup': 'imp-cat', 'rev-home': 'home', 'rev-cat': 'rev-home', 'rev-level': 'rev-cat', 'rev-lib': 'rev-home', 'rev-set': 'rev-home',
-    'lob-home': lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode', leaderboard: lbFrom };
+    'lob-home': lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode', wwtest: 'lob-home', leaderboard: lbFrom, character: chFrom };
   useBack(() => {
     if (!loaded) return true;
     if (screen === 'home') {
@@ -922,10 +1055,17 @@ function AppInner() {
   else if (screen === 'guide') body = <Guide roles={roles} onBack={() => setScreen('home')} />;
   else if (screen === 'ww-mode') body = <ModeChoice title="Werewolf" accent="#e0952b" blurb="How do you want to play?" modTitle="Moderator mode" modSub="One phone, one moderator. The moderator runs the night and everybody plays around the table." onBack={() => setScreen('home')} onModerator={() => { setSelected({}); setScreen('pick'); }} onLobby={() => { setLobbyGame('werewolf'); setScreen('lob-home'); }} />;
   else if (screen === 'imp-mode') body = <ModeChoice title="Impostor" accent="#b3303f" blurb="How do you want to play?" modTitle="Pass the phone" modSub="One phone is passed around the table. Each player secretly sees their word, or that they are the impostor." onBack={() => setScreen('home')} onModerator={() => { setSelected({}); setScreen('imp-pick'); }} onLobby={() => { setLobbyGame('impostor'); setScreen('lob-home'); }} />;
-  else if (screen === 'account') body = <AccountScreen onBack={() => setScreen('home')} onLeaderboard={() => { setLbFrom('account'); setScreen('leaderboard'); }} />;
+  else if (screen === 'account') body = <AccountScreen onBack={() => setScreen('home')} onLeaderboard={() => { setLbFrom('account'); setScreen('leaderboard'); }} onCharacter={() => { setChFrom('account'); setScreen('character'); }} />;
+  else if (screen === 'character') body = <CharacterScreen onBack={() => setScreen(chFrom)} />;
   else if (screen === 'leaderboard') body = <LeaderboardScreen onBack={() => setScreen(lbFrom)} />;
-  else if (screen === 'lob-home') body = <LobbyHome game={lobbyGame} onBack={() => setScreen(lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode')} onAccount={() => setScreen('account')} onEnter={(l) => { setLobby(l); setScreen('lob-room'); }} />;
-  else if (screen === 'lob-room' && lobby) body = <LobbyRoom lobby={lobby} roles={roles} onExit={() => { setLobby(null); setScreen('home'); }} />;
+  else if (screen === 'lob-home') body = <LobbyHome game={lobbyGame} onBack={() => setScreen(lobbyGame === 'werewolf' ? 'ww-mode' : 'imp-mode')} onAccount={() => setScreen('account')} onCharacter={() => { setChFrom('lob-home'); setScreen('character'); }} onTest={() => setScreen('wwtest')} onEnter={(l) => { setLobby(l); setScreen('lob-room'); }} />;
+  else if (screen === 'wwtest') body = <TestSetup roles={roles} onBack={() => setScreen('lob-home')} onStart={(sess, opts) => { setTestBackend(sess.hostApi); TEST.active = true; TEST.myRole = opts.myRole; setTestSess({ ...sess, opts }); setLobby({ code: sess.code, name: 'You' }); setScreen('lob-room'); }} />;
+  else if (screen === 'lob-room' && lobby) body = (
+    <View style={{ flex: 1 }}>
+      {!!testSess && <View style={{ backgroundColor: '#7a4fd8', paddingVertical: 3 }}><Text style={{ color: '#fff', textAlign: 'center', fontSize: 11, fontWeight: '800' }}>TEST MODE — computer players, nothing is saved</Text></View>}
+      <LobbyRoom lobby={lobby} roles={roles} onExit={() => { setLobby(null); if (testSess) { endTest(); setScreen('lob-home'); } else setScreen('home'); }} />
+    </View>
+  );
   else if (screen === 'rev-home') body = <RevMenu count={revLib.clips.length} onBack={() => setScreen('home')} onPlay={() => setScreen('rev-cat')} onLibrary={() => setScreen('rev-lib')} onSettings={() => setScreen('rev-set')} />;
   else if (screen === 'rev-set') body = <RevSettingsScreen set={revSet} onChange={changeRevSet} onBack={() => setScreen('rev-home')} />;
   else if (screen === 'rev-lib') body = <RevLibrary clips={revLib.clips} settings={revSet} onSettings={changeRevSet} onAdd={revLib.add} onRename={revLib.rename} onRemove={revLib.remove} onBack={() => setScreen('rev-home')} />;
@@ -978,7 +1118,7 @@ function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
   return (
     <View style={{ flex: 1, overflow: 'hidden', backgroundColor: '#000' }}>
       <Animated.Image source={WALLPAPER} resizeMode="cover"
-        style={[StyleSheet.absoluteFill, { width: undefined, height: undefined, transform: [{ scale: zoom.interpolate({ inputRange: [0, 1], outputRange: [1, 1.07] }) }] }]} />
+        style={[StyleSheet.absoluteFill, { width: '100%', height: '100%', transform: [{ scale: zoom.interpolate({ inputRange: [0, 1], outputRange: [1, 1.07] }) }] }]} />
       <TouchableOpacity onPress={onToggleMute} style={s.muteBtn} activeOpacity={0.8}>
         <Text style={{ fontSize: 20 }}>{muted ? '🔇' : '🔊'}</Text>
       </TouchableOpacity>
@@ -986,7 +1126,7 @@ function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
         <View>
           <FadeUp delay={150} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Werewolf Game" onPress={onNew} style={[s.wide, { backgroundColor: '#e0952b' }]} /></FadeUp>
           <FadeUp delay={260} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Impostor Game" onPress={onImpostor} style={[s.wide, { backgroundColor: '#b3303f' }]} /></FadeUp>
-          <FadeUp delay={370} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Reverse Game" onPress={onReverse} style={[s.wide, { backgroundColor: '#2f8f83' }]} /></FadeUp>
+          {Platform.OS !== 'web' && <FadeUp delay={370} dy={30} style={{ alignItems: 'stretch' }}><Btn title="Reverse Game" onPress={onReverse} style={[s.wide, { backgroundColor: '#2f8f83' }]} /></FadeUp>}
           <FadeUp delay={480} dy={30} style={{ alignItems: 'stretch' }}>
             <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
               <View style={{ flex: 1 }}><Btn title="Players Library" kind="ghost" onPress={() => go('library')} style={s.menuGhost} /></View>
@@ -1002,6 +1142,7 @@ function Home({ go, onNew, onImpostor, onReverse, muted, onToggleMute }) {
           </FadeUp>
         </View>
       </View>
+      <Text pointerEvents="none" style={{ position: 'absolute', bottom: 6, left: 0, right: 0, textAlign: 'center', color: 'rgba(255,255,255,0.65)', fontSize: 11, fontWeight: '700' }}>Version {APP_VERSION}.{UPDATE_NO}</Text>
     </View>
   );
 }
@@ -1687,16 +1828,33 @@ function ImpPlay({ deal, onAgain, onSettings, onExit }) {
 }
 
 /* ---------- LOBBY MODE: play on several phones. The host's phone deals the roles, everybody sees their own card ---------- */
-const lobbyApi = createLobbyApi({ config: FIREBASE, storage: AsyncStorage });
+const realLobbyApi = createLobbyApi({ config: FIREBASE, storage: AsyncStorage });
+// Test mode swaps the online backend for a private in-memory one (see testBots.js); everything else keeps calling `lobbyApi`.
+let testBackend = null;
+const setTestBackend = (api) => { testBackend = api; };
+const lobbyApi = new Proxy(realLobbyApi, { get: (target, key) => (testBackend || target)[key] });
+const TEST = { active: false, myRole: null };   // Test mode: which role the player wants to try
+// Test mode: give the player the role they want to try (swap with whoever got it)
+const forceRole = (st, uid, roleId) => {
+  const A = st.A.map((a) => ({ ...a }));
+  const mine = A.find((a) => a.player.id === uid);
+  const other = A.find((a) => a.role.id === roleId && a.player.id !== uid);
+  if (!mine || !other || mine.role.id === roleId) return st;
+  const r = mine.role; mine.role = other.role; other.role = r;
+  A.forEach((a) => { delete a.target; });
+  A.forEach((a) => { if (a.role.winOnTarget) { const o = A.filter((x) => x.player.id !== a.player.id); if (o.length) a.target = o[Math.floor(Math.random() * o.length)].player.id; } });
+  return { ...st, A };
+};
 // Google sign-in is a native module: it only exists in an APK built with it (not in Expo Go), so load it defensively
 let GoogleSDK = null;
-try { GoogleSDK = require('@react-native-google-signin/google-signin'); } catch (e) { GoogleSDK = null; }
+if (Platform.OS !== 'web') { try { GoogleSDK = require('@react-native-google-signin/google-signin'); } catch (e) { GoogleSDK = null; } }
 const LOBBY_NAME_KEY = 'ww_lobby_name_v1';
+const LAST_LOBBY_KEY = 'ww_last_lobby_v1';   // the lobby I was in, so I can come back after a dropped connection
 const BLOCK_KEY = 'ww_blocked_v1';
 const DEFAULT_LOBBY = () => ({ count: 1, hints: 3, mins: 3, seeCat: false, seeMates: false, cats: Object.fromEntries(IMPOSTOR_CATEGORIES.map((c) => [c.id, true])) });
 const lastId = (l) => (l.length ? l[l.length - 1].id : '');
 
-const DEFAULT_WW = () => ({ counts: null, auto: true, nightSecs: 40, discussSecs: 150, voteSecs: 30, revealRoles: true });
+const DEFAULT_WW = () => ({ counts: null, auto: true, nightSecs: 40, discussSecs: 150, voteSecs: 30, revealRoles: false, trial: true, trialSecs: 20 });
 const TIERS = [
   { id: 'gullible', name: 'Gullible', min: 0, color: '#b58f5e', blurb: 'Easily swayed by lies and crowd panic.', img: require('./assets/ranks/gullible.png') },
   { id: 'bystander', name: 'Bystander', min: 100, color: '#c9ad82', blurb: 'Watches events unfold without reading the room.', img: require('./assets/ranks/bystander.png') },
@@ -1827,7 +1985,7 @@ function LeaderboardScreen({ onBack }) {
 }
 
 /* ---------- Account page: profile, rank, stats, Google sign-in, leaderboard, delete account ---------- */
-function AccountScreen({ onBack, onLeaderboard }) {
+function AccountScreen({ onBack, onLeaderboard, onCharacter }) {
   const [name, setName] = useState('');
   const [acct, setAcct] = useState(null);       // { linked, email }
   const [prof, setProf] = useState(null);       // { rating, games, wins }
@@ -1950,7 +2108,12 @@ function AccountScreen({ onBack, onLeaderboard }) {
               )}
             </View>
             {/* leaderboard */}
-            <TouchableOpacity activeOpacity={0.85} onPress={onLeaderboard} style={[s.row, { marginTop: 18, borderColor: '#3a6fd8', backgroundColor: '#1d2a55' }]}>
+            <TouchableOpacity activeOpacity={0.85} onPress={onCharacter} style={[s.row, { marginTop: 18, borderColor: '#7a4fd8', backgroundColor: '#2a1d55' }]}>
+              <Character av={prof && prof.avatar ? { h: prof.avatar.h, o: prof.avatar.o, g: prof.avatar.g } : null} uid={me || 'me'} size={46} />
+              <View style={{ flex: 1 }}><Text style={s.rowText}>My character &amp; shop</Text><Text style={s.sub}>{prof && prof.coins !== undefined ? `${prof.coins} coins · ` : ''}Change your head and outfit</Text></View>
+              <Text style={s.link}>Open ›</Text>
+            </TouchableOpacity>
+            <TouchableOpacity activeOpacity={0.85} onPress={onLeaderboard} style={[s.row, { marginTop: 10, borderColor: '#3a6fd8', backgroundColor: '#1d2a55' }]}>
               <Text style={{ fontSize: 26 }}>🏆</Text>
               <View style={{ flex: 1 }}><Text style={s.rowText}>Leaderboard</Text><Text style={s.sub}>See every player and your ranking</Text></View>
               <Text style={s.link}>Open ›</Text>
@@ -1980,14 +2143,106 @@ function AccountScreen({ onBack, onLeaderboard }) {
   );
 }
 
-function LobbyHome({ game, onBack, onEnter, onAccount }) {
+// Test mode: choose how many computer players and which roles, then play a real lobby against them
+function TestSetup({ roles, onBack, onStart }) {
+  const list = roles && roles.length ? roles : DEFAULT_ROLES;
+  const [n, setN] = useState(8);
+  const [auto, setAuto] = useState(true);
+  const [counts, setCounts] = useState(() => suggestCounts(8, list));
+  const [fast, setFast] = useState(true);
+  const [myRole, setMyRole] = useState('random');
+  const [chat, setChat] = useState(true);
+  const [whisper, setWhisper] = useState(true);
+  const [voteMe, setVoteMe] = useState('random');
+  const [verdict, setVerdict] = useState('random');
+  const [busy, setBusy] = useState(false);
+  const eff = auto ? suggestCounts(n, list) : counts;
+  const err = WW.validateCounts(n, eff, list);
+  const total = list.reduce((a, r) => a + (eff[r.id] || 0), 0);
+  const setPlayers = (v) => { const k = Math.max(WW.MIN_WW_PLAYERS, Math.min(MAX_PLAYERS, v)); setN(k); if (!auto) setCounts(suggestCounts(k, list)); setMyRole('random'); };
+  const bump = (id, d) => { setCounts((c) => ({ ...c, [id]: Math.max(0, (c[id] || 0) + d) })); setMyRole('random'); };
+  const go = async () => {
+    if (err) { Alert.alert('Roles', err); return; }
+    setBusy(true);
+    try {
+      const settings = { auto, counts: auto ? null : counts, nightSecs: fast ? 20 : 40, discussSecs: fast ? 40 : 150, voteSecs: fast ? 20 : 30, revealRoles: false, trial: true, trialSecs: fast ? 12 : 20 };
+      const sess = await createTestSession({ players: n, settings, myName: 'You' });
+      onStart(sess, { chat, whisper, voteMe: voteMe === 'me', verdict, myRole: myRole === 'random' || !(eff[myRole] > 0) ? null : myRole });
+    } catch (e) { Alert.alert('Test mode', String((e && e.message) || e)); setBusy(false); }
+  };
+  const stepBtn = (label, onPress) => <TouchableOpacity activeOpacity={0.8} onPress={onPress} style={{ width: 44, height: 44, borderRadius: 22, backgroundColor: '#2d3160', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: '#fff', fontSize: 24, fontWeight: '800' }}>{label}</Text></TouchableOpacity>;
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="Test mode" onBack={onBack} />
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 30 }}>
+        <Text style={[s.sub, { lineHeight: 20, marginBottom: 12 }]}>You are the host of a private practice lobby on this phone. Computer players join, vote, give verdicts, chat and whisper to you. Nothing is saved online: no rating, no coins.</Text>
+        <Text style={s.label}>Players (you + computer players)</Text>
+        <View style={[s.row, { justifyContent: 'center', gap: 22 }]}>
+          {stepBtn('−', () => setPlayers(n - 1))}
+          <Text style={{ color: '#fff', fontSize: 34, fontWeight: '900', minWidth: 60, textAlign: 'center' }}>{n}</Text>
+          {stepBtn('+', () => setPlayers(n + 1))}
+        </View>
+        <Text style={[s.sub, { textAlign: 'center', marginTop: -4 }]}>{WW.MIN_WW_PLAYERS} to {MAX_PLAYERS} players</Text>
+
+        <Text style={[s.label, { marginTop: 14 }]}>Roles</Text>
+        <SwitchRow title="Pick roles myself" sub={auto ? 'Off: the game picks a balanced set of roles' : 'On: set how many of each role'} value={!auto} onChange={(v) => { setAuto(!v); if (v) setCounts(suggestCounts(n, list)); setMyRole('random'); }} />
+        {!auto && (
+          <View style={{ marginTop: 6 }}>
+            {list.map((r) => (
+              <View key={r.id} style={[s.row, { paddingVertical: 6 }]}>
+                <RoleAvatar role={r} size={40} />
+                <View style={{ flex: 1 }}><Text style={s.rowText}>{r.name}</Text><Text style={[s.sub, { color: r.team === 'Villain' ? '#ff8a9a' : r.team === 'Neutral' ? '#ffd66b' : '#6ee7a8' }]}>{r.team}</Text></View>
+                {stepBtn('−', () => bump(r.id, -1))}
+                <Text style={{ color: '#fff', fontSize: 20, fontWeight: '800', width: 28, textAlign: 'center' }}>{eff[r.id] || 0}</Text>
+                {stepBtn('+', () => bump(r.id, 1))}
+              </View>
+            ))}
+          </View>
+        )}
+        <Text style={[s.sub, { marginTop: 6, color: err ? '#ff8a8a' : '#6ee7a8' }]}>{err || `${total} roles for ${n} players ✓`}</Text>
+
+        <Text style={[s.label, { marginTop: 14 }]}>Your role</Text>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+          {[{ id: 'random', name: 'Random' }, ...list.filter((r) => (eff[r.id] || 0) > 0)].map((r) => (
+            <TouchableOpacity key={r.id} activeOpacity={0.85} onPress={() => setMyRole(r.id)} style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 18, backgroundColor: myRole === r.id ? '#6f78ff' : '#252848' }}>
+              <Text style={{ color: '#fff', fontWeight: '800' }}>{r.name}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        <Text style={[s.label, { marginTop: 14 }]}>Computer players</Text>
+        <SwitchRow title="Fast timers" sub="Night 20 s, day 40 s, vote 20 s, trial 12 s" value={fast} onChange={setFast} />
+        <SwitchRow title="They chat" sub="Speech bubbles and the chat ping" value={chat} onChange={setChat} />
+        <SwitchRow title="They whisper to me" sub="Test the whisper sound and tab" value={whisper} onChange={setWhisper} />
+        <Text style={[s.sub, { marginTop: 10, marginBottom: 4 }]}>Who do they vote for?</Text>
+        <Segmented value={voteMe} onChange={setVoteMe} options={[{ id: 'random', label: 'Random' }, { id: 'me', label: 'Always me' }]} />
+        <Text style={[s.sub, { marginTop: 10, marginBottom: 4 }]}>Their final verdict</Text>
+        <Segmented value={verdict} onChange={setVerdict} options={[{ id: 'random', label: 'Random' }, { id: 'lynch', label: 'Lynch' }, { id: 'spare', label: 'Spare' }]} />
+        <View style={{ height: 18 }} />
+        <Btn title={busy ? 'Setting up…' : 'Start test lobby'} onPress={go} disabled={busy} />
+        <Text style={[s.sub, { textAlign: 'center', marginTop: 10, fontSize: 12, lineHeight: 18 }]}>You arrive in the lobby as host. Press "Start game" there. "Always me" is handy to test the trial and the final verdict.</Text>
+      </ScrollView>
+    </View>
+  );
+}
+
+function LobbyHome({ game, onBack, onEnter, onAccount, onCharacter, onTest }) {
   const ww = game === 'werewolf';
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [prof, setProf] = useState(null);
   useEffect(() => { AsyncStorage.getItem(LOBBY_NAME_KEY).then((v) => { if (v) setName(v); }).catch(() => {}); }, []);
-  useEffect(() => { if (lobbyApi.configured) lobbyApi.profile().then(setProf).catch(() => {}); }, []);
+  const [last, setLast] = useState(null);
+  useEffect(() => { AsyncStorage.getItem(LAST_LOBBY_KEY).then((v) => { const o = v ? JSON.parse(v) : null; if (o && o.code && Date.now() - (o.ts || 0) < 6 * 60 * 60 * 1000) setLast(o); }).catch(() => {}); }, []);
+  const comeBack = async () => {
+    setBusy(true);
+    try { const r = await lobbyApi.joinLobby(last.code, last.name || cleanName(name) || 'Player'); onEnter({ code: r.code, name: last.name || cleanName(name) }); }
+    catch (e) { AsyncStorage.removeItem(LAST_LOBBY_KEY).catch(() => {}); setLast(null); Alert.alert('Could not return', `${String((e && e.message) || e)}\n\nThe lobby may be closed. You can join with a code instead.`); }
+    setBusy(false);
+  };
+  const [myUid, setMyUid] = useState('');
+  useEffect(() => { if (lobbyApi.configured) { lobbyApi.profile().then(setProf).catch(() => {}); lobbyApi.me().then(setMyUid).catch(() => {}); } }, []);
   const go = async (host) => {
     const n = cleanName(name);
     if (!n) return Alert.alert('Your name', 'Type the name other players will see.');
@@ -2011,6 +2266,10 @@ function LobbyHome({ game, onBack, onEnter, onAccount }) {
         <Text style={[s.sub, { textAlign: 'center', lineHeight: 21, marginBottom: 12 }]}>
           Everybody plays on their own phone. The host creates a lobby and shares the code; each player sees their own secret card.
         </Text>
+        {ww && <TouchableOpacity activeOpacity={0.85} onPress={onTest} style={[s.row, { borderColor: '#7a4fd8', backgroundColor: '#251d4a', marginBottom: 12 }]}>
+          <View style={{ flex: 1 }}><Text style={s.rowText}>Test mode</Text><Text style={s.sub}>Practice alone with computer players — pick the players and roles. No internet needed.</Text></View>
+          <Text style={s.link}>Open ›</Text>
+        </TouchableOpacity>}
         {!lobbyApi.configured ? (
           <View style={[s.row, { backgroundColor: '#3a3320', borderColor: '#ffcf70', alignItems: 'flex-start' }]}>
             <Text style={[s.rowText, { flex: 1, fontWeight: '400', lineHeight: 21 }]}>
@@ -2019,6 +2278,12 @@ function LobbyHome({ game, onBack, onEnter, onAccount }) {
           </View>
         ) : (
           <>
+            {!!last && (
+              <TouchableOpacity activeOpacity={0.85} onPress={comeBack} disabled={busy} style={[s.row, { borderColor: '#3ddc97', backgroundColor: '#14352a', marginBottom: 12 }]}>
+                <View style={{ flex: 1 }}><Text style={s.rowText}>Return to my game</Text><Text style={s.sub}>You were in lobby {last.code}. Tap to get back in — your role and progress are kept.</Text></View>
+                <Text style={s.link}>Return ›</Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity activeOpacity={0.85} onPress={onAccount} style={[s.row, { borderColor: t.cur.color }]}>
               <RankBadge tier={t.cur} size={44} />
               <View style={{ flex: 1 }}>
@@ -2027,6 +2292,11 @@ function LobbyHome({ game, onBack, onEnter, onAccount }) {
               </View>
               <Text style={s.link}>Account ›</Text>
             </TouchableOpacity>
+            {ww && <TouchableOpacity activeOpacity={0.85} onPress={onCharacter} style={[s.row, { paddingVertical: 8 }]}>
+              <Character av={prof && prof.avatar ? { h: prof.avatar.h, o: prof.avatar.o, g: prof.avatar.g } : null} uid={myUid || 'me'} size={44} />
+              <View style={{ flex: 1 }}><Text style={s.rowText}>My character &amp; shop</Text><Text style={s.sub}>{prof && prof.coins !== undefined ? `${prof.coins} coins` : 'Customize your look'}</Text></View>
+              <Text style={s.link}>Open ›</Text>
+            </TouchableOpacity>}
             <Text style={s.label}>Your name</Text>
             <TextInput style={s.input} placeholder="Name shown to other players" placeholderTextColor="#777" maxLength={16} value={name} onChangeText={setName} />
             <View style={{ height: 14 }} />
@@ -2126,7 +2396,7 @@ function WwHostRunner({ code, roleDefs }) {
       Object.keys(pub).forEach((k) => { paths[`ww/${k}`] = pub[k] === undefined ? null : pub[k]; });
       const prompts = wwPromptsFor(E, st);
       paths.prompts = prompts;
-      const needN = st.phase === 'vote' ? st.A.filter((a) => a.alive).length : prompts ? Object.keys(prompts).length : 0;
+      const needN = st.phase === 'vote' ? st.A.filter((a) => a.alive).length : st.phase === 'trial' ? st.A.filter((a) => a.alive && a.player.id !== st.trial.target).length : prompts ? Object.keys(prompts).length : 0;
       paths['ww/need'] = needN || null; paths['ww/ready'] = null; R.ready = 0;   // "3 / 6 ready" counter
       (changed || []).forEach((uid) => { paths[`private/${uid}/notices`] = R.notices[uid] || null; });
       paths['hostSecret/state'] = JSON.stringify({ s: WW.serialize(st), n: R.notices });
@@ -2165,6 +2435,15 @@ function WwHostRunner({ code, roleDefs }) {
         if (has('skip') || now >= st.endsAt || alive.every((id) => subs[id])) {
           const votes = {}; Object.keys(subs).forEach((u) => { votes[u] = subs[u] && subs[u].target; });
           st = WW.tallyVotes(E, st, votes, now); changed = true;
+        }
+      } else if (st.phase === 'trial') {
+        const subs = (await lobbyApi.wwSubmissions(code, 'trial', st.day)) || {};
+        const judges = st.A.filter((a) => a.alive && a.player.id !== st.trial.target).map((a) => a.player.id);
+        const cnt = Object.keys(subs).length;
+        if (cnt !== R.ready) { R.ready = cnt; lobbyApi.wwPublish(code, { 'ww/ready': cnt }).catch(() => {}); }
+        if (has('skip') || now >= st.endsAt || judges.every((id) => subs[id])) {
+          const verdicts = {}; Object.keys(subs).forEach((u) => { verdicts[u] = subs[u] && subs[u].v; });
+          st = WW.finishTrial(E, st, verdicts, now); changed = true;
         }
       } else if (st.phase === 'revenge') {
         const key = revKey(st);
@@ -2217,7 +2496,7 @@ const CardGrid = ({ children, cols, pad = 32 }) => {
   );
 };
 // one card: a role picture (from the moderator mode assets) or a player's initial. Pops in, bounces when selected.
-const PCard = ({ role, name, sub, subColor, dim, dead, on, onPress, delay = 0, children }) => {
+const PCard = ({ role, look, name, sub, subColor, dim, dead, on, onPress, delay = 0, children }) => {
   const base = useGrid();
   const ctx = React.useContext(GridCtx);
   const cardW = ctx ? ctx.cardW : base.cardW;
@@ -2228,7 +2507,7 @@ const PCard = ({ role, name, sub, subColor, dim, dead, on, onPress, delay = 0, c
         <TouchableOpacity activeOpacity={onPress ? 0.85 : 1} disabled={!onPress} onPress={onPress}
           style={[s.card, { width: '100%', paddingHorizontal: 4 }, on && s.cardOn, dead && { borderColor: '#7a1f2b' }, dim && { opacity: 0.5 }]}>
           <View>
-            {role ? <RoleAvatar role={role} size={size} /> : <Avatar fallback={(name || '?')[0].toUpperCase()} size={size} />}
+            {role ? <RoleAvatar role={role} size={size} /> : look ? <Character av={look.av} uid={look.uid} size={size + 6} /> : <Avatar fallback={(name || '?')[0].toUpperCase()} size={size} />}
             {on && <View style={s.badge}><Text style={{ color: '#fff', fontWeight: '800' }}>✓</Text></View>}
           </View>
           <Text style={[s.cardName, { fontSize: 13 }]} numberOfLines={1}>{name}</Text>
@@ -2414,14 +2693,15 @@ function SettingsView({ isWw, settings }) {
           })}
         </CardGrid>
         <View style={{ flexDirection: 'row', gap: 8 }}>
-          {[['Night', settings.nightSecs], ['Discussion', settings.discussSecs], ['Voting', settings.voteSecs]].map(([l, v]) => (
+          {[['Night', settings.nightSecs], ['Discussion', settings.discussSecs], ['Voting', settings.voteSecs], ...(settings.trial !== false ? [['Trial', settings.trialSecs || 20]] : [])].map(([l, v]) => (
             <View key={l} style={{ flex: 1, backgroundColor: '#1e2140', borderRadius: 14, paddingVertical: 10, alignItems: 'center' }}>
               <Text style={[s.sub, { fontSize: 12 }]}>{l}</Text>
               <Text style={{ color: '#fff', fontSize: 22, fontWeight: '800' }}>{secsText(v)}</Text>
             </View>
           ))}
         </View>
-        <Text style={[s.sub, { marginTop: 10, textAlign: 'center' }]}>{settings.revealRoles ? "A dead player's role is shown to everyone" : "A dead player's role stays hidden"}</Text>
+        <Text style={[s.sub, { marginTop: 10, textAlign: 'center' }]}>{settings.trial !== false ? 'Final verdict on: the accused stands in the middle and the village decides.' : 'No final verdict: the most voted player is out right away.'}</Text>
+        <Text style={[s.sub, { marginTop: 4, textAlign: 'center' }]}>{settings.revealRoles ? "A dead player's role is shown to everyone" : "A dead player's role stays hidden"}</Text>
       </View>
     );
   }
@@ -2471,18 +2751,271 @@ function WwSettings({ players, roles, settings, update }) {
         <MiniStepper label="Discussion" value={settings.discussSecs} min={30} max={600} format={secsText} onChange={(v) => update({ discussSecs: v })} />
         <MiniStepper label="Voting" value={settings.voteSecs} min={10} max={120} format={secsText} onChange={(v) => update({ voteSecs: v })} />
       </View>
+      <SwitchRow title="Final verdict (trial)" sub="The most voted player stands in the middle; the others choose lynch or spare" value={settings.trial !== false} onChange={(v) => update({ trial: v })} />
+      {settings.trial !== false && <View style={{ flexDirection: 'row', marginBottom: 10 }}><MiniStepper label="Trial length" value={settings.trialSecs || 20} min={10} max={60} format={secsText} onChange={(v) => update({ trialSecs: v })} /></View>}
       <SwitchRow title="Show a dead player's role" sub="Everybody learns the role of players who die" value={settings.revealRoles} onChange={(v) => update({ revealRoles: v })} />
     </>
   );
 }
 
+// ===================== CHARACTERS: head + outfit, the town circle, the shop =====================
+// One character = an outfit layer with a head layer on top (images from assets/characters, or coloured placeholders).
+const Character = ({ av, uid, size = 56, look, dead }) => {
+  const { head, outfit, gear } = look || lookOf(av, uid);
+  const S = size;
+  const abs = { position: 'absolute', left: 0, top: 0, width: S, height: S };
+  return (
+    <View style={{ width: S, height: S, opacity: dead ? 0.4 : 1 }}>
+      {outfit.src ? <Image source={outfit.src} style={abs} resizeMode="contain" /> : (
+        <>
+          <View style={{ position: 'absolute', left: S * 0.2, top: S * 0.52, width: S * 0.6, height: S * 0.46, borderTopLeftRadius: S * 0.26, borderTopRightRadius: S * 0.26, borderBottomLeftRadius: S * 0.08, borderBottomRightRadius: S * 0.08, backgroundColor: outfit.color }} />
+          <View style={{ position: 'absolute', left: S * 0.4, top: S * 0.52, width: S * 0.2, height: S * 0.1, borderBottomLeftRadius: S * 0.1, borderBottomRightRadius: S * 0.1, backgroundColor: outfit.trim }} />
+          <View style={{ position: 'absolute', left: S * 0.1, top: S * 0.6, width: S * 0.13, height: S * 0.13, borderRadius: S * 0.07, backgroundColor: head.skin || '#f5d0b0' }} />
+          <View style={{ position: 'absolute', left: S * 0.77, top: S * 0.6, width: S * 0.13, height: S * 0.13, borderRadius: S * 0.07, backgroundColor: head.skin || '#f5d0b0' }} />
+        </>
+      )}
+      {head.src ? <Image source={head.src} style={abs} resizeMode="contain" /> : (
+        <>
+          <View style={{ position: 'absolute', left: S * 0.27, top: S * 0.06, width: S * 0.46, height: S * 0.46, borderRadius: S * 0.23, backgroundColor: head.skin }} />
+          {!!head.hair && <View style={{ position: 'absolute', left: S * 0.27, top: S * 0.04, width: S * 0.46, height: S * 0.2, borderTopLeftRadius: S * 0.23, borderTopRightRadius: S * 0.23, borderBottomLeftRadius: S * 0.05, borderBottomRightRadius: S * 0.05, backgroundColor: head.hair }} />}
+          <View style={{ position: 'absolute', left: S * 0.38, top: S * 0.28, width: S * 0.06, height: S * 0.07, borderRadius: S * 0.03, backgroundColor: '#1a1a24' }} />
+          <View style={{ position: 'absolute', left: S * 0.56, top: S * 0.28, width: S * 0.06, height: S * 0.07, borderRadius: S * 0.03, backgroundColor: '#1a1a24' }} />
+          <View style={{ position: 'absolute', left: S * 0.42, top: S * 0.4, width: S * 0.16, height: S * 0.04, borderRadius: S * 0.02, backgroundColor: 'rgba(30,20,20,0.55)' }} />
+        </>
+      )}
+      {!!gear && (gear.src ? <Image source={gear.src} style={abs} resizeMode="contain" /> : gear.kind === 'cap' ? (
+        <View style={{ position: 'absolute', left: S * 0.25, top: S * 0.0, width: S * 0.5, height: S * 0.2, borderTopLeftRadius: S * 0.25, borderTopRightRadius: S * 0.25, backgroundColor: gear.color }} />
+      ) : gear.kind === 'crown' ? (
+        <View style={{ position: 'absolute', left: S * 0.3, top: S * 0.0, width: S * 0.4, height: S * 0.13, borderBottomWidth: S * 0.04, borderBottomColor: '#b3862a', borderTopLeftRadius: S * 0.04, borderTopRightRadius: S * 0.04, backgroundColor: gear.color }} />
+      ) : null)}
+    </View>
+  );
+};
+
+// one player on the ring. The accused glides to the middle of the circle.
+const CircleSlot = ({ p, x, y, size, cx, cy, accused, isMe, dead, silenced, badge, ring, check, onPress }) => {
+  const t = useRef(new Animated.Value(accused ? 1 : 0)).current;
+  useEffect(() => { Animated.spring(t, { toValue: accused ? 1 : 0, friction: 6, tension: 50, useNativeDriver: true }).start(); }, [accused]);
+  const W = size + 18;
+  const label = isMe ? 'You' : p.name;
+  return (
+    <Animated.View style={{ position: 'absolute', left: x - W / 2, top: y - size / 2, width: W, alignItems: 'center', zIndex: accused ? 20 : 1,
+      transform: [{ translateX: t.interpolate({ inputRange: [0, 1], outputRange: [0, cx - x] }) }, { translateY: t.interpolate({ inputRange: [0, 1], outputRange: [0, cy - y - 6] }) }, { scale: t.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] }) }] }}>
+      <TouchableOpacity activeOpacity={0.8} onPress={onPress} hitSlop={{ top: 4, bottom: 10, left: 4, right: 4 }} style={{ alignItems: 'center' }}>
+        <Bounce trigger={dead}>
+          <View style={{ borderRadius: size / 2 + 4, borderWidth: ring ? 2 : 0, borderColor: ring || 'transparent', backgroundColor: ring ? 'rgba(255,255,255,0.08)' : 'transparent' }}>
+            <Character av={p.av} uid={p.uid} size={size} dead={dead} />
+            {dead && <Text style={{ position: 'absolute', alignSelf: 'center', top: size * 0.22, color: '#ff5c6c', fontSize: size * 0.5, fontWeight: '900' }}>✕</Text>}
+            {check && <View style={{ position: 'absolute', top: -2, right: -4, width: 18, height: 18, borderRadius: 9, backgroundColor: '#2fbf84', alignItems: 'center', justifyContent: 'center' }}><Text style={{ color: '#fff', fontWeight: '900', fontSize: 11 }}>✓</Text></View>}
+            {!!badge && <PopIn from={0.3} style={{ position: 'absolute', top: -4, left: -4 }}><View style={{ minWidth: 20, height: 20, borderRadius: 10, backgroundColor: '#d63a4a', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}><Text style={{ color: '#fff', fontWeight: '900', fontSize: 11 }}>{badge}</Text></View></PopIn>}
+            {silenced && !dead && <View style={{ position: 'absolute', bottom: 0, right: -4, backgroundColor: '#ffcf70', borderRadius: 8, paddingHorizontal: 4 }}><Text style={{ color: '#3a2a00', fontWeight: '900', fontSize: 9 }}>MUTE</Text></View>}
+          </View>
+        </Bounce>
+        <Text style={{ color: isMe ? '#ffd66b' : dead ? '#8a8ca8' : '#e8eaff', fontSize: 10, fontWeight: isMe ? '800' : '600', marginTop: 1, maxWidth: W + 6, textAlign: 'center' }} numberOfLines={1}>{label}</Text>
+      </TouchableOpacity>
+    </Animated.View>
+  );
+};
+
+// All living players stand in a circle (up to 16). Tap one to act. `pickable`: ids that can be chosen right now. `marked`: ids with a check.
+function TownCircle({ players, ww, me, chat, onTap, pickable, marked, height = 300, center }) {
+  const { width: winW } = useWindowDimensions();
+  const [w, setW] = useState(winW);
+  const N = Math.max(1, players.length);
+  const h = height;
+  const cx = w / 2; const cy = h / 2 - 4;
+  const calc = (sz) => ({ rx: Math.max(40, w / 2 - sz / 2 - 10), ry: Math.max(40, h / 2 - sz / 2 - 16) });
+  let size = 56; let { rx, ry } = calc(size);
+  const per = (a, b) => 2 * Math.PI * Math.sqrt((a * a + b * b) / 2);
+  size = Math.max(30, Math.min(64, (per(rx, ry) / N) * 0.88));
+  ({ rx, ry } = calc(size));
+  const meIdx = Math.max(0, players.findIndex((p) => p.uid === me));
+  const pos = players.map((p, i) => {
+    const a = Math.PI / 2 + ((i - meIdx) / N) * Math.PI * 2;   // I stand at the bottom
+    return { p, x: cx + rx * Math.cos(a), y: cy + ry * Math.sin(a) };
+  });
+  const accused = ww.trial && ww.trial.target;
+  const tally = (ww.phase === 'trial' || ww.phase === 'result') && ww.lastVote ? ww.lastVote.tally || {} : {};
+  const now = lobbyApi.serverNow();
+  const bubbles = [];
+  const seenU = new Set();
+  for (let i = chat.length - 1; i >= 0 && bubbles.length < 3; i--) {
+    const m = chat[i];
+    if (seenU.has(m.uid) || !m.ts || now - m.ts > 7000) continue;
+    seenU.add(m.uid);
+    const at = pos.find((q) => q.p.uid === m.uid);
+    if (at) bubbles.push({ m, at });
+  }
+  const sq = Math.min(rx, ry) * 1.15;
+  return (
+    <View style={{ height: h }} onLayout={(e) => setW(e.nativeEvent.layout.width)}>
+      {w > 0 && (
+        <>
+          <View pointerEvents="none" style={{ position: 'absolute', left: cx - sq * 0.8, top: cy - sq * 0.8, width: sq * 1.6, height: sq * 1.6, borderRadius: sq * 0.8, backgroundColor: accused ? 'rgba(214,58,74,0.14)' : 'rgba(255,255,255,0.05)', borderWidth: 2, borderColor: accused ? 'rgba(255,92,108,0.5)' : 'rgba(255,255,255,0.1)' }} />
+          {!accused && !!center && <View pointerEvents="none" style={{ position: 'absolute', left: cx - sq * 0.62, top: cy - 38, width: sq * 1.24, height: 76, alignItems: 'center', justifyContent: 'center' }}>{center}</View>}
+          {pos.map(({ p, x, y }) => {
+            const isDead = !!(ww.dead && ww.dead[p.uid]);
+            const isPick = !!(pickable && pickable.has(p.uid));
+            return (
+              <CircleSlot key={p.uid} p={p} x={x} y={y} size={size} cx={cx} cy={cy} accused={accused === p.uid} isMe={p.uid === me} dead={isDead}
+                silenced={!!(ww.silenced && ww.silenced[p.uid])} badge={tally[p.uid] || 0} check={!!(marked && marked.includes(p.uid))}
+                ring={accused === p.uid ? '#ff5c6c' : isPick ? '#6f78ff' : null} onPress={() => onTap(p.uid)} />
+            );
+          })}
+          {bubbles.map(({ m, at }) => {
+            const bw = 120;
+            const left = Math.max(2, Math.min(w - bw - 2, at.x - bw / 2));
+            const top = Math.max(0, at.y - size / 2 - 34);
+            return (
+              <FadeUp key={m.id} dy={6} duration={200} style={{ position: 'absolute', left, top, width: bw, zIndex: 40, alignItems: 'center' }}>
+                <View style={{ backgroundColor: '#fff', borderRadius: 10, paddingVertical: 3, paddingHorizontal: 7 }}>
+                  <Text style={{ color: '#1a1d38', fontSize: 11, fontWeight: '600' }} numberOfLines={2}>{m.text}</Text>
+                </View>
+              </FadeUp>
+            );
+          })}
+        </>
+      )}
+    </View>
+  );
+}
+
+// bottom sheet when you tap a character: look at them, whisper, vote …
+function PlayerSheet({ p, ww, isMe, roleById, rounds, onClose }) {
+  const isDead = !!(ww.dead && ww.dead[p.uid]);
+  const rid = ww.roles && ww.roles[p.uid];
+  const t = tierOf(p.rating);
+  const status = isDead ? `Dead${rid ? ` — was ${roleById(rid).name}` : ''}` : (ww.silenced && ww.silenced[p.uid]) ? 'Alive (cannot talk today)' : 'Alive';
+  return (
+    <Overlay onClose={onClose}><View style={{ flex: 1, backgroundColor: 'rgba(4,5,18,0.78)', justifyContent: 'flex-end' }}>
+      <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={onClose} />
+      <FadeUp dy={40} style={{ alignItems: 'stretch' }}>
+        <View style={{ backgroundColor: '#1a1d38', padding: 16, borderTopLeftRadius: 22, borderTopRightRadius: 22, gap: 10 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+            <View style={{ backgroundColor: '#25284a', borderRadius: 18, padding: 4 }}><Character av={p.av} uid={p.uid} size={84} dead={isDead} /></View>
+            <View style={{ flex: 1 }}>
+              <Text style={[s.title, { fontSize: 21 }]} numberOfLines={1}>{p.name}{isMe ? ' (you)' : ''}</Text>
+              <Text style={[s.sub, { marginTop: 2 }]}>{t.cur.name} · ⭐ {p.rating || 0}</Text>
+              <Text style={{ color: isDead ? '#ff8a9a' : '#6ee7a8', fontWeight: '700', marginTop: 4 }}>{status}</Text>
+            </View>
+          </View>
+          {rounds}
+          <Btn title="Close" kind="ghost" sfx="none" onPress={onClose} />
+        </View>
+      </FadeUp>
+    </View></Overlay>
+  );
+}
+
+// the wardrobe + shop: try things on, buy with coins, wear them
+function CharacterScreen({ onBack, code, embedded }) {
+  const [data, setData] = useState(null);       // { coins, owned, avatar }
+  const [err, setErr] = useState('');
+  const [mode, setMode] = useState('wardrobe');  // wardrobe | shop
+  const [part, setPart] = useState('head');      // head (face) | gear (headgear) | outfit
+  const [look, setLook] = useState(null);        // what is shown on the preview { h, o }
+  const [busy, setBusy] = useState(false);
+  const [uid, setUid] = useState('');
+  useEffect(() => {
+    if (!lobbyApi.configured) { setErr('Online features are not set up in this build.'); return; }
+    Promise.all([lobbyApi.wardrobe(), lobbyApi.account()]).then(([d, a]) => {
+      setData(d); setUid(a.uid);
+      const l = lookOf(d.avatar, a.uid);
+      setLook({ h: l.head.id, o: l.outfit.id, g: l.gear.id });
+    }).catch(() => setErr('Could not load your wardrobe. Check your connection.'));
+  }, []);
+  const worn = data ? lookOf(data.avatar, uid) : null;
+  const items = part === 'head' ? HEADS : part === 'gear' ? GEARS : OUTFITS;
+  const KEY = { head: 'h', gear: 'g', outfit: 'o' };
+  const list = data ? items.filter((it) => (mode === 'shop' ? !isOwned(it, data.owned) : isOwned(it, data.owned))) : [];
+  const sel = look ? look[KEY[part]] : null;
+  const previewLook = look ? lookOf(look, uid) : null;
+  const wornId = worn ? (part === 'head' ? worn.head.id : part === 'gear' ? worn.gear.id : worn.outfit.id) : null;
+  const hItem = look ? findOr(HEADS, look.h) : null; const oItem = look ? findOr(OUTFITS, look.o) : null; const gItem = look ? findOr(GEARS, look.g) : null;
+  const needBuy = !data || !look ? null : !isOwned(hItem, data.owned) ? hItem : !isOwned(oItem, data.owned) ? oItem : !isOwned(gItem, data.owned) ? gItem : null;   // what the preview still needs to be bought
+  const otherLocked = false;
+  const same = !!(worn && look && worn.head.id === look.h && worn.outfit.id === look.o && worn.gear.id === look.g);
+  const wear = async () => {
+    setBusy(true);
+    try { const av = await lobbyApi.equip(look.h, look.o, code, look.g); setData((d) => ({ ...d, avatar: av })); Sound.play('proceed'); } catch (e) { Alert.alert('Could not save', String((e && e.message) || e)); }
+    setBusy(false);
+  };
+  const buy = async () => {
+    setBusy(true);
+    try {
+      const r = await lobbyApi.buyItem(needBuy.id, needBuy.price);
+      setData((d) => ({ ...d, coins: r.coins, owned: r.owned }));
+      Sound.play('proceed');
+    } catch (e) { Alert.alert('Could not buy', String((e && e.message) || e)); }
+    setBusy(false);
+  };
+  const confirmBuy = () => Alert.alert(`Buy ${needBuy.name}?`, `${needBuy.price} coins`, [{ text: 'Cancel', style: 'cancel' }, { text: 'Buy', onPress: buy }]);
+  const tile = (it, i) => {
+    const on = it.id === sel;
+    const base = look || { h: '', o: '', g: 'none' };
+    const tl = lookOf({ ...base, [KEY[part]]: it.id }, uid);
+    return (
+      <PopIn key={it.id} delay={i * 25} from={0.7} style={{ width: '31.5%' }}>
+        <TouchableOpacity activeOpacity={0.85} onPress={() => setLook({ ...base, [KEY[part]]: it.id })} style={[s.card, { width: '100%' }, on && s.cardOn]}>
+          <Character look={tl} size={64} />
+          <Text style={[s.cardName, { fontSize: 12 }]} numberOfLines={1}>{it.name}</Text>
+          <Text style={[s.sub, { fontSize: 11, color: it.id === wornId ? '#6ee7a8' : isOwned(it, data.owned) ? '#a9acc9' : '#ffd66b' }]}>{it.id === wornId ? 'Wearing' : isOwned(it, data.owned) ? 'Owned' : `${it.price} coins`}</Text>
+        </TouchableOpacity>
+      </PopIn>
+    );
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <Header title="My character" onBack={onBack} right={data ? <View style={{ backgroundColor: '#3a3320', borderRadius: 14, paddingVertical: 5, paddingHorizontal: 12 }}><Text style={{ color: '#ffd66b', fontWeight: '900' }}>{data.coins} coins</Text></View> : null} />
+      {!data ? <View style={s.center}><Text style={s.sub}>{err || 'Loading…'}</Text></View> : (
+        <>
+          <View style={{ alignItems: 'center', paddingVertical: 10 }}>
+            <View style={{ width: 170, height: 150, alignItems: 'center', justifyContent: 'center' }}>
+              <Glow color="#6f78ff" size={150} />
+              <Bob amount={4} duration={1400}><Character look={previewLook} size={130} /></Bob>
+            </View>
+          </View>
+          <View style={{ paddingHorizontal: 12, gap: 8 }}>
+            <Segmented value={mode} onChange={setMode} options={[{ id: 'wardrobe', label: 'Wardrobe' }, { id: 'shop', label: 'Shop' }]} />
+            <Segmented value={part} onChange={setPart} options={[{ id: 'head', label: 'Faces' }, { id: 'gear', label: 'Headgear' }, { id: 'outfit', label: 'Outfits' }]} />
+          </View>
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+            {list.length === 0 && <Text style={[s.sub, { textAlign: 'center', width: '100%', marginTop: 20 }]}>{mode === 'shop' ? 'You own everything here. Nice!' : 'Nothing here yet.'}</Text>}
+            {list.map(tile)}
+            {!usingArt && <Text style={[s.sub, { width: '100%', textAlign: 'center', fontSize: 11, marginTop: 8 }]}>Placeholder art — add your own pictures in assets/characters.</Text>}
+          </ScrollView>
+          <View style={{ padding: 12, borderTopWidth: 1, borderTopColor: '#2d3160', backgroundColor: '#14162b', gap: 6 }}>
+            {needBuy ? (
+              <>
+                <Text style={[s.sub, { textAlign: 'center', color: data.coins >= needBuy.price ? '#a9acc9' : '#ff8a8a' }]}>{data.coins >= needBuy.price ? `${needBuy.name} — ${needBuy.price} coins` : `You need ${needBuy.price - data.coins} more coins. Play and win games to earn coins.`}</Text>
+                <Btn title={`Buy for ${needBuy.price} coins`} onPress={confirmBuy} disabled={busy || data.coins < needBuy.price} />
+              </>
+            ) : (
+              <>
+                {otherLocked && <Text style={[s.sub, { textAlign: 'center', fontSize: 12, color: '#ffcf70' }]}>Your preview has an item you have not bought yet — open the Shop tab to buy it.</Text>}
+                <Btn title={same ? 'Wearing this look' : 'Wear this look'} onPress={wear} disabled={busy || same || otherLocked} />
+              </>
+            )}
+            <Text style={[s.sub, { textAlign: 'center', fontSize: 11 }]}>Earn coins: +{COIN_GAME} per game, +{COIN_WIN} more for a win.</Text>
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+const findOr = (list, id) => list.find((x) => x.id === id) || list[0];
+
 // the role card: flips open when the game starts, can be opened again from the top bar
+// full-screen layer that always sits on top of everything (a real Modal, so it can never end up inside the layout)
+const Overlay = ({ onClose, children }) => (
+  <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>{children}</Modal>
+);
 function RoleSheet({ role, mine, intro, onClose }) {
   const [flipped, setFlipped] = useState(!intro);
   const tc = role.team === 'Villain' ? '#ff5c6c' : role.team === 'Neutral' ? '#ffd24d' : '#3ddc97';
   return (
-    <View style={{ ...StyleSheet.absoluteFillObject, zIndex: 40, backgroundColor: 'rgba(6,7,22,0.97)' }}>
-      <ScrollView contentContainerStyle={{ flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+    <Overlay onClose={onClose}><View style={{ flex: 1, backgroundColor: 'rgba(6,7,22,0.98)' }}>
+      <ScrollView contentContainerStyle={{ flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 20, paddingTop: 44, paddingBottom: 32 }}>
         {!flipped ? (
           <TouchableOpacity activeOpacity={0.9} onPress={() => setFlipped(true)} style={{ alignItems: 'center' }}>
             <Bob>
@@ -2496,12 +3029,12 @@ function RoleSheet({ role, mine, intro, onClose }) {
           </TouchableOpacity>
         ) : (
           <View style={{ alignItems: 'center', width: '100%' }}>
-            <View style={{ width: 200, height: 200, alignItems: 'center', justifyContent: 'center' }}>
-              <Glow color={tc} size={230} />
-              <Sparks color={tc} />
-              <FlipIn><RoleAvatar role={role} size={170} /></FlipIn>
+            <View style={{ width: 150, height: 150, alignItems: 'center', justifyContent: 'center' }}>
+              <Glow color={tc} size={170} />
+              <Sparks color={tc} radius={100} />
+              <FlipIn><RoleAvatar role={role} size={128} /></FlipIn>
             </View>
-            <FadeUp delay={250} dy={14}><Text style={{ color: tc, fontSize: 36, fontWeight: '900', marginTop: 4 }}>{role.name}</Text></FadeUp>
+            <FadeUp delay={250} dy={14}><Text style={{ color: tc, fontSize: 32, fontWeight: '900', marginTop: 2 }}>{role.name}</Text></FadeUp>
             <FadeUp delay={350} dy={14}><Tag team={role.team} /></FadeUp>
             <FadeUp delay={450} dy={14}><Text style={[s.sub, { marginTop: 12, lineHeight: 21, textAlign: 'center' }]}>{role.desc}</Text></FadeUp>
             {(mine.mates || []).length > 0 && <FadeUp delay={550} dy={14}><Text style={[s.rowText, { marginTop: 14, color: '#ff8a9a', textAlign: 'center' }]}>Your villain team: {mine.mates.join(', ')}</Text></FadeUp>}
@@ -2512,11 +3045,11 @@ function RoleSheet({ role, mine, intro, onClose }) {
                 {Object.values(mine.notices).map((t, i) => <Text key={i} style={[s.rowText, { fontWeight: '400', fontSize: 15, marginBottom: 4 }]}>{t}</Text>)}
               </View>
             )}
-            <Btn title={intro ? "Got it — let's play" : 'Close'} onPress={onClose} style={{ marginTop: 22, alignSelf: 'stretch' }} />
+            <Btn title={intro ? "Got it — let's play" : 'Close'} onPress={onClose} style={{ marginTop: 18, alignSelf: 'stretch' }} />
           </View>
         )}
       </ScrollView>
-    </View>
+    </View></Overlay>
   );
 }
 
@@ -2543,7 +3076,7 @@ function PlayerStrip({ players, ww, me, roleById }) {
 }
 
 // What a player sees during an online Werewolf game: ONE focused screen per phase, buttons pinned at the bottom (no long scrolling)
-function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, talkBlock, onSend, goTab, introSeen, setIntroSeen }) {
+function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, talkBlock, onSend, onWhisper, goTab, introSeen, setIntroSeen }) {
   const { meta, ww, mine, prompt, me, players } = snap;
   const [picks, setPicks] = useState([]);
   const [picks2, setPicks2] = useState([]);   // the Wendigo's second choice (who to kidnap)
@@ -2553,14 +3086,17 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
   const [roleOpen, setRoleOpen] = useState(false);
   const [hostOpen, setHostOpen] = useState(false);
   const [draft, setDraft] = useState('');
+  const [sheet, setSheet] = useState(null);     // uid of the player whose card is open
+  const [newsHidden, setNewsHidden] = useState(0);   // day whose secret news the player tapped away
+  const { height: winH } = useWindowDimensions();
   const nowS = lobbyApi.serverNow();
-  useBack(() => { if (hostOpen) setHostOpen(false); else setRoleOpen(false); return true; }, hostOpen || roleOpen);
+  useBack(() => { if (sheet) setSheet(null); else if (hostOpen) setHostOpen(false); else setRoleOpen(false); return true; }, hostOpen || roleOpen || !!sheet);
   const nameOf = (uid) => (players.find((p) => p.uid === uid) || {}).name || '?';
   const phase = ww ? ww.phase : '';
   const dead = !!(ww && ww.dead && ww.dead[me]);
   const left = ww && ww.endsAt ? Math.max(0, Math.round((ww.endsAt - nowS) / 1000)) : 0;
   const keyNow = ww ? `${phase}:${ww.day}:${prompt ? prompt.night : ''}` : '';
-  useEffect(() => { setPicks([]); setPicks2([]); setStage(0); setSent(''); }, [keyNow]);
+  useEffect(() => { setPicks([]); setPicks2([]); setStage(0); setSent(''); setSheet(null); }, [keyNow]);
   const revealed = meta.state === 'revealed';
   const introOpen = !!(mine && mine.role && introSeen !== mine.round && !revealed);
   const night = phase === 'night' || phase === 'revenge';
@@ -2581,24 +3117,29 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
   useEffect(() => { if (prevDead.current !== null && deadCount > prevDead.current && !revealed) Sound.play('killed'); prevDead.current = deadCount; }, [deadCount]);
   useEffect(() => () => { Sound.setTrack('day'); }, []);
   const myRole = mine && mine.role ? roleById(mine.role) : null;
+  const newsNow = mine && mine.notices ? Object.values(mine.notices).filter((t) => String(t).startsWith(`Night ${ww ? ww.day : 0}:`)) : [];   // what the Seer / Lookout / ... learned last night
   const cmd = (c) => { if (wwHostCmd.current) wwHostCmd.current(c); };
   const send = async (kind, value, value2) => {
     setBusy(true);
     try {
       if (kind === 'action') await lobbyApi.submitAction(code, prompt.night, value, value2);
+      else if (kind === 'trial') await lobbyApi.submitTrialVote(code, ww.day, value);
       else await lobbyApi.submitVote(code, ww.day, value);
       setSent(JSON.stringify([value, value2 || null]));
     } catch (e) { Alert.alert('Could not send', String((e && e.message) || e)); }
     setBusy(false);
   };
+  // a dead player has no night power: the decoy prompt is answered silently ("none") so the night can still end early, and nothing is shown
+  const deadDecoy = !!(dead && prompt && prompt.ghost && phase === 'night' && prompt.night === (ww && ww.day));
+  useEffect(() => { if (deadDecoy && !sent) lobbyApi.submitAction(code, prompt.night, ['none'], prompt.second ? ['none'] : null).then(() => setSent(JSON.stringify([['none'], null]))).catch(() => {}); }, [deadDecoy, sent]);
   const aliveIds = ww && ww.alive ? Object.keys(ww.alive) : [];
 
   if (!ww || !mine || !myRole) return <View style={s.center}><Dots text="Getting your role" /></View>;
 
   const tc = night ? '#8ab4ff' : '#ffd66b';
-  const title = revealed ? 'Game over' : { night: 'Night', discuss: 'Day', vote: 'Vote', result: 'Result', revenge: 'Revenge' }[phase] || '';
+  const title = revealed ? 'Game over' : { night: 'Night', discuss: 'Day', vote: 'Vote', trial: 'Trial', result: 'Result', revenge: 'Revenge' }[phase] || '';
   const ready = ww.need > 0 ? `${ww.ready || 0} / ${ww.need} ready` : '';
-  const splash = { night: [`Night ${ww.day}`, 'The village falls asleep', '#8ab4ff'], discuss: [`Day ${ww.day}`, 'Who can be trusted?', '#ffd66b'], vote: ['Vote!', 'Choose who to eliminate', '#ff8a9a'], revenge: ['Revenge!', 'The Avenger strikes back', '#ff8a9a'] }[phase];
+  const splash = { night: [`Night ${ww.day}`, 'The village falls asleep', '#8ab4ff'], discuss: [`Day ${ww.day}`, 'Who can be trusted?', '#ffd66b'], vote: ['Vote!', 'Choose who to eliminate', '#ff8a9a'], trial: ['Final verdict', 'Lynch or spare?', '#ff8a9a'], revenge: ['Revenge!', 'The Avenger strikes back', '#ff8a9a'] }[phase];
 
   // ---- top bar
   const topBar = (
@@ -2626,7 +3167,28 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
   );
 
   let main = null; let footer = null;
-  const promptNow = prompt && ((phase === 'night' && prompt.night === ww.day) || (phase === 'revenge' && String(prompt.night).startsWith('rev')));
+  const promptNow = !deadDecoy && prompt && ((phase === 'night' && prompt.night === ww.day) || (phase === 'revenge' && String(prompt.night).startsWith('rev')));
+  const pr = promptNow ? prompt : null;
+  const two = !!(pr && pr.second);
+  const stg = two ? stage : 0;
+  const cur = pr ? (stg === 1 ? pr.second : pr) : null;
+  const curPicks = stg === 1 ? picks2 : picks;
+  const setCur = stg === 1 ? setPicks2 : setPicks;
+  const mySent = sent ? JSON.parse(sent)[0] : null;
+  const accusedId = ww.trial && ww.trial.target;
+  // the circle: who can be tapped for the current job, who has a check mark
+  let pickable = null; let marked = [];
+  if (!revealed && night && pr && !pr.selfOnly && cur) { pickable = new Set(cur.targets); marked = curPicks; }
+  else if (!revealed && phase === 'vote' && !dead) { pickable = new Set(aliveIds.filter((id) => id !== me)); marked = mySent && mySent !== 'skip' ? [mySent] : []; }
+  const onCircleTap = (uid) => {
+    if (pickable && night && pr && pickable.has(uid)) {   // night: one tap picks (or un-picks) the player
+      const has = curPicks.includes(uid);
+      setSent('');
+      setCur(has ? curPicks.filter((x) => x !== uid) : (cur.need === 1 ? [uid] : [...curPicks, uid].slice(-cur.need)));
+      return;
+    }
+    setSheet(uid);
+  };
 
   if (revealed && meta.result) {
     const R = meta.result;
@@ -2664,12 +3226,6 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
     ) : <Dots text="Waiting for the host" />;
   } else if (night) {
     if (promptNow) {
-      const pr = prompt;
-      const two = !!pr.second;
-      const stg = two ? stage : 0;
-      const cur = stg === 1 ? pr.second : pr;
-      const curPicks = stg === 1 ? picks2 : picks;
-      const setCur = stg === 1 ? setPicks2 : setPicks;
       const done = !!sent;
       const okAll = picks.length === pr.need && (!two || picks2.length === pr.second.need);
       main = (
@@ -2680,6 +3236,8 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
               <View style={{ flex: 1 }}>
                 <Text style={[s.rowText, { fontSize: 15 }]}>{stg === 1 ? pr.second.text : pr.text}</Text>
                 {pr.usesLeft != null && <Text style={s.sub}>Uses left: {pr.usesLeft}</Text>}
+                {pr.doused !== undefined && <Text style={s.sub}>🛢️ Doused: {pr.doused.length ? pr.doused.map(nameOf).join(', ') : 'nobody yet'}</Text>}
+                {pr.selfLeft !== undefined && <Text style={s.sub}>{pr.selfLeft ? '🩺 You may heal yourself once this game.' : '🩺 You already healed yourself once — pick someone else.'}</Text>}
               </View>
             </View>
             {two && <Segmented value={String(stg)} onChange={(v) => setStage(Number(v))} options={[{ id: '0', label: 'Eliminate', badge: picks.length === pr.need ? '✓' : '', badgeColor: '#1f6b4a' }, { id: '1', label: 'Kidnap', badge: picks2.length === pr.second.need ? '✓' : '', badgeColor: '#1f6b4a' }]} />}
@@ -2690,14 +3248,13 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
               <Text style={[s.sub, { marginTop: 12, textAlign: 'center' }]}>{done ? 'Locked in.' : 'Choose now.'}</Text>
             </View>
           ) : (
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }}>
-              <Text style={[s.sub, { marginBottom: 6 }]}>{cur.need > 1 ? `Choose ${cur.need} players (${curPicks.length}/${cur.need})` : 'Tap a player'}</Text>
-              {targetGrid(cur.targets, (id) => curPicks.includes(id), (id) => {
-                const has = curPicks.includes(id);
-                setSent('');
-                setCur(has ? curPicks.filter((x) => x !== id) : (cur.need === 1 ? [id] : [...curPicks, id].slice(-cur.need)));
-              })}
-            </ScrollView>
+            <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 }}>
+              <Text style={[s.sub, { textAlign: 'center' }]}>{cur.need > 1 ? `Tap ${cur.need} characters in the circle (${curPicks.length}/${cur.need})` : 'Tap a character in the circle'}</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 8 }}>
+                {curPicks.map((id) => <PopIn key={id} from={0.5}><View style={{ backgroundColor: '#2d3160', borderRadius: 14, paddingVertical: 6, paddingHorizontal: 12 }}><Text style={{ color: '#fff', fontWeight: '800' }}>{nameOf(id)}</Text></View></PopIn>)}
+                {curPicks.length === 0 && <Text style={{ color: '#6f78ff', fontWeight: '700' }}>Nobody chosen yet</Text>}
+              </View>
+            </View>
           )}
         </View>
       );
@@ -2717,6 +3274,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
             </View>
             <View style={{ flex: 1 }}><Btn title="Skip" kind="ghost" onPress={() => { setPicks([]); setPicks2([]); send('action', ['none'], two ? ['none'] : null); }} disabled={busy} /></View>
           </View>
+          {!!pr.ignite && <View style={{ marginTop: 8 }}><Btn title="🔥 Ignite — burn everyone doused" kind="danger" onPress={() => { setPicks([]); send('action', ['self']); }} disabled={busy} /></View>}
         </View>
       );
     } else {
@@ -2731,7 +3289,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
       );
     }
   } else if (phase === 'discuss') {
-    const recent = chat.slice(-5);
+    const recent = chat.slice(-3);
     main = (
       <View style={{ flex: 1 }}>
         {!!ww.dawn && (
@@ -2769,19 +3327,39 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
       </View>
     );
   } else if (phase === 'vote') {
-    const myVote = sent ? JSON.parse(sent)[0] : null;
-    main = dead ? (
-      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}><Bob><Text style={[s.rowText, { textAlign: 'center' }]}>The living are voting…</Text></Bob>{!!ready && <Text style={[s.sub, { marginTop: 8 }]}>{ready}</Text>}</View>
-    ) : (
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }}>
-        <Text style={[s.sub, { marginBottom: 6 }]}>Who should be voted out? Tap to vote — you can change it until time is up.</Text>
-        {targetGrid(aliveIds.filter((id) => id !== me), (id) => myVote === id, (id) => send('vote', id))}
-      </ScrollView>
+    const myVote = mySent;
+    main = (
+      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20 }}>
+        {dead ? <Bob><Text style={[s.rowText, { textAlign: 'center' }]}>The living are voting…</Text></Bob> : (
+          <>
+            <Text style={[s.rowText, { textAlign: 'center' }]}>Who should be voted out?</Text>
+            <Text style={[s.sub, { textAlign: 'center', marginTop: 4 }]}>Tap a character in the circle, then choose "Vote". You can change it until time is up.</Text>
+          </>
+        )}
+        {!!ready && <Text style={[s.sub, { marginTop: 8 }]}>{ready}</Text>}
+      </View>
     );
     footer = dead ? null : (
       <View>
-        <Text style={[s.sub, { textAlign: 'center', marginBottom: 6, color: myVote ? '#6ee7a8' : '#a9acc9' }]}>{myVote ? (myVote === 'skip' ? 'You voted to skip' : `Your vote: ${nameOf(myVote)}`) : 'You have not voted yet'}{ready ? ` · ${ready}` : ''}</Text>
+        <Text style={[s.sub, { textAlign: 'center', marginBottom: 6, color: myVote ? '#6ee7a8' : '#a9acc9' }]}>{myVote ? (myVote === 'skip' ? 'You voted to skip' : `Your vote: ${nameOf(myVote)}`) : 'You have not voted yet'}</Text>
         <Btn title={myVote === 'skip' ? 'Skipping (tap a player to change)' : 'Skip — vote nobody'} kind="ghost" onPress={() => send('vote', 'skip')} />
+      </View>
+    );
+  } else if (phase === 'trial') {
+    const iAmAccused = accusedId === me;
+    const against = ((ww.lastVote && ww.lastVote.tally) || {})[accusedId] || 0;
+    main = (
+      <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20 }}>
+        <PopIn from={0.6}><Text style={{ color: '#ff8a9a', fontSize: 12, fontWeight: '900', letterSpacing: 2 }}>FINAL VERDICT</Text></PopIn>
+        <FadeUp delay={150}><Text style={[s.title, { textAlign: 'center', marginTop: 4 }]}>{iAmAccused ? 'You stand accused!' : `${nameOf(accusedId)} stands accused`}</Text></FadeUp>
+        <Text style={[s.sub, { textAlign: 'center', marginTop: 6, lineHeight: 20 }]}>{against} vote{against === 1 ? '' : 's'} against them. {iAmAccused ? 'Plead your case in the Chat tab — the others decide your fate.' : 'Lynch them, or spare them? A tie spares them.'}</Text>
+        {!!ready && <Text style={[s.sub, { marginTop: 8 }]}>{ready}</Text>}
+      </View>
+    );
+    footer = dead || iAmAccused ? <Text style={[s.sub, { textAlign: 'center' }]}>{dead ? 'You can only watch now.' : 'Waiting for the village to decide…'}</Text> : (
+      <View style={{ flexDirection: 'row', gap: 10 }}>
+        <View style={{ flex: 1 }}><Btn title={mySent === 'lynch' ? '✓ Lynch' : 'Lynch'} kind="danger" sfx="none" onPress={() => send('trial', 'lynch')} disabled={busy} /></View>
+        <View style={{ flex: 1 }}><Btn title={mySent === 'spare' ? '✓ Spare' : 'Spare'} sfx="none" onPress={() => send('trial', 'spare')} disabled={busy} /></View>
       </View>
     );
   } else if (phase === 'result') {
@@ -2792,7 +3370,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
     main = (
       <ScrollView contentContainerStyle={{ padding: 16 }}>
         <PopIn from={0.8} style={{ alignItems: 'stretch' }}>
-          <View style={{ backgroundColor: 'rgba(43,34,80,0.95)', borderRadius: 18, padding: 18, borderWidth: 2, borderColor: lv.out ? '#ff5c6c' : '#6f78ff' }}>
+          <View style={{ backgroundColor: 'rgba(43,34,80,0.95)', borderRadius: 18, padding: 18, borderWidth: 2, borderColor: lv.out ? '#ff5c6c' : lv.spared ? '#3ddc97' : '#6f78ff' }}>
             <Text style={{ color: '#a9acc9', fontSize: 12, fontWeight: '800', letterSpacing: 1 }}>THE VILLAGE HAS SPOKEN</Text>
             <Text style={{ color: '#fff', fontSize: 20, fontWeight: '800', marginTop: 6, lineHeight: 27 }}>{lv.text}</Text>
           </View>
@@ -2816,24 +3394,50 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
   return (
     <PhaseBg night={night}>
       {topBar}
-      {!revealed && <PlayerStrip players={players} ww={ww} me={me} roleById={roleById} />}
+      {!revealed && !night && newsNow.length > 0 && newsHidden !== ww.day && (
+        <PopIn from={0.9} style={{ alignItems: 'stretch', paddingHorizontal: 12, paddingTop: 6 }}>
+          <TouchableOpacity activeOpacity={0.9} onPress={() => setNewsHidden(ww.day)} style={{ backgroundColor: 'rgba(32,52,92,0.96)', borderRadius: 14, borderWidth: 2, borderColor: '#6f78ff', padding: 10 }}>
+            <Text style={{ color: '#8ab4ff', fontSize: 11, fontWeight: '800', letterSpacing: 1 }}>🔮 SECRET NEWS · only you can see this · tap to hide</Text>
+            {newsNow.map((t, i) => <Text key={i} style={{ color: '#fff', fontSize: 14, fontWeight: '700', marginTop: 3 }}>{String(t).replace(/^Night \d+: /, '')}</Text>)}
+          </TouchableOpacity>
+        </PopIn>
+      )}
+      {!revealed && (
+        <TownCircle players={players} ww={ww} me={me} chat={chat} height={Math.max(230, Math.min(360, Math.round(winH * 0.4)))} onTap={onCircleTap} pickable={pickable} marked={marked}
+          center={<><Text style={{ color: night ? '#8ab4ff' : '#ffd66b', fontSize: 18, fontWeight: '900' }}>{night ? 'Night' : 'Day'} {ww.day}</Text><Text style={{ color: '#d6d9f5', fontSize: 12, fontWeight: '600' }}>{aliveIds.length} alive</Text></>} />
+      )}
       <View style={{ flex: 1 }}>{main}</View>
       {!!footer && <View style={{ padding: 12, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.1)', backgroundColor: 'rgba(8,9,26,0.55)' }}>{footer}</View>}
       <PhaseSplash id={splash && !introOpen && !roleOpen ? tk : ''} title={splash ? splash[0] : ''} sub={splash ? splash[1] : ''} color={splash ? splash[2] : '#fff'} />
       {hostOpen && (
-        <View style={{ ...StyleSheet.absoluteFillObject, zIndex: 35, backgroundColor: 'rgba(4,5,18,0.8)', justifyContent: 'flex-end' }}>
+        <Overlay onClose={() => setHostOpen(false)}><View style={{ flex: 1, backgroundColor: 'rgba(4,5,18,0.8)', justifyContent: 'flex-end' }}>
           <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setHostOpen(false)} />
           <FadeUp dy={40} style={{ alignItems: 'stretch' }}>
             <View style={{ backgroundColor: '#1a1d38', padding: 16, borderTopLeftRadius: 22, borderTopRightRadius: 22, gap: 10 }}>
               <Text style={[s.title, { textAlign: 'center' }]}>Host controls</Text>
               <Btn title="+30 seconds" kind="ghost" sfx="none" onPress={() => { cmd('extend'); setHostOpen(false); }} />
-              <Btn title={{ night: 'End the night now', discuss: 'Start the vote now', vote: 'Count the votes now', result: 'Start the next night', revenge: 'Skip the revenge' }[phase] || 'Next'} onPress={() => { cmd('skip'); setHostOpen(false); }} />
+              <Btn title={{ night: 'End the night now', discuss: 'Start the vote now', vote: 'Count the votes now', result: 'Start the next night', revenge: 'Skip the revenge', trial: 'End the trial now' }[phase] || 'Next'} onPress={() => { cmd('skip'); setHostOpen(false); }} />
               <Btn title="Cancel the game" kind="danger" sfx="deny" onPress={() => { setHostOpen(false); onBack(); }} />
               <Btn title="Close" kind="ghost" sfx="none" onPress={() => setHostOpen(false)} />
             </View>
           </FadeUp>
-        </View>
+        </View></Overlay>
       )}
+      {!!sheet && (() => {
+        const sp = players.find((x) => x.uid === sheet);
+        if (!sp) return null;
+        const isMe = sp.uid === me; const tDead = !!(ww.dead && ww.dead[sp.uid]);
+        const canTalk = !isMe && !tDead && !dead && !revealed;
+        return (
+          <PlayerSheet p={sp} ww={ww} isMe={isMe} roleById={roleById} onClose={() => setSheet(null)} rounds={(
+            <View style={{ gap: 8 }}>
+              {canTalk && (talkBlock ? <Text style={[s.sub, { textAlign: 'center' }]}>{talkBlock}</Text> : <Btn title={`Whisper to ${sp.name}`} sfx="none" onPress={() => { setSheet(null); onWhisper(sp.uid); }} />)}
+              {phase === 'vote' && !dead && !isMe && !tDead && <Btn title={mySent === sp.uid ? 'Remove my vote' : `Vote to eliminate ${sp.name}`} kind={mySent === sp.uid ? 'ghost' : 'danger'} sfx="none" onPress={() => { send('vote', mySent === sp.uid ? 'skip' : sp.uid); setSheet(null); }} />}
+              {phase === 'trial' && !isMe && <Text style={[s.sub, { textAlign: 'center' }]}>{accusedId === sp.uid ? 'This player is on trial.' : 'Waiting for the final verdict.'}</Text>}
+            </View>
+          )} />
+        );
+      })()}
       {(introOpen || roleOpen) && <RoleSheet role={myRole} mine={mine} intro={introOpen} onClose={() => { if (introOpen) setIntroSeen(mine.round); setRoleOpen(false); }} />}
     </PhaseBg>
   );
@@ -2841,7 +3445,7 @@ function WwPlay({ code, snap, roleById, isHost, onAgain, onBack, onLeave, chat, 
 
 function LobbyRoom({ lobby, roles, onExit }) {
   useKeepAwake();
-  useBack(() => { if (tab !== 'game') { setTab('game'); setPeer(null); } else leave(); return true; });
+  useBack(() => { if (wardrobe) setWardrobe(false); else if (tab !== 'game') { setTab('game'); setPeer(null); } else leave(); return true; });
   const code = lobby.code;
   const [snap, setSnap] = useState(null);
   const [offline, setOffline] = useState(false);
@@ -2860,16 +3464,26 @@ function LobbyRoom({ lobby, roles, onExit }) {
   const [grave, setGrave] = useState([]);            // Werewolf: ghost chat
   const [note, setNote] = useState('');              // Werewolf: my notes (my will)
   const [wills, setWills] = useState({});            // uid -> text of players who died
+  const [willQ, setWillQ] = useState([]);            // dead players whose will is about to be shown to everybody
+  const willCache = useRef({}); const willShown = useRef(null); const willRound = useRef(-1);
   const [seg, setSeg] = useState('players');       // pre-game: players | settings
+  const [wardrobe, setWardrobe] = useState(false);  // my character / shop overlay
+  const [whisperSound, setWhisperSound] = useState(Sound.whisperOn);
+  useEffect(() => { AsyncStorage.getItem('anaxios_whisper_sound').then((v) => { if (v === '0') { Sound.whisperOn = false; setWhisperSound(false); } }).catch(() => {}); }, []);
+  const toggleWhisperSound = (v) => { Sound.whisperOn = v; setWhisperSound(v); AsyncStorage.setItem('anaxios_whisper_sound', v ? '1' : '0').catch(() => {}); };
   const [introSeen, setIntroSeen] = useState(0);    // Werewolf: round whose role card was already opened
   const noteTimer = useRef(null);
   const noteLoaded = useRef('');
   const seenWords = useRef(new Set());
   const tabRef = useRef('game');
+  const rejoinTries = useRef(0);
+  const lastVer = useRef(0);
+  const [notesSeg, setNotesSeg] = useState('log');   // Werewolf Notes tab: log | notes
   const scroller = useRef(null);
   tabRef.current = tab;
 
   useEffect(() => { AsyncStorage.getItem(BLOCK_KEY).then((v) => { if (v) setBlocked(JSON.parse(v)); }).catch(() => {}); }, []);
+  useEffect(() => { if (!TEST.active) AsyncStorage.setItem(LAST_LOBBY_KEY, JSON.stringify({ code, name: lobby.name, ts: Date.now() })).catch(() => {}); }, [code]);
   useEffect(() => {
     let stop = false; let timer = null; let n = 0; let fails = 0; let running = false;
     const run = async () => {
@@ -2878,30 +3492,47 @@ function LobbyRoom({ lobby, roles, onExit }) {
       try {
         const sn = await lobbyApi.snapshot(code);
         if (stop) return;
-        if (!sn.meta) { setGone('closed'); return; }
-        if (!sn.players.some((p) => p.uid === sn.me)) { setGone('removed'); return; }
+        if (!sn.meta) { AsyncStorage.removeItem(LAST_LOBBY_KEY).catch(() => {}); setGone('closed'); return; }
+        if (!sn.players.some((p) => p.uid === sn.me)) {
+          const kicked = !!(sn.meta.kicked && sn.meta.kicked[sn.me]);
+          if (!kicked && rejoinTries.current < 3) {   // my player record vanished (dropped connection, left by mistake): put myself back — the secret card and role are still saved
+            rejoinTries.current++;
+            try { await lobbyApi.joinLobby(code, lobby.name); } catch (e) {}
+            running = false; timer = setTimeout(run, 800); return;
+          }
+          setGone('removed'); return;
+        }
+        rejoinTries.current = 0;
+        const meRec = sn.players.find((p) => p.uid === sn.me);
+        if (meRec && meRec.ver !== UPDATE_NO && !TEST.active && Date.now() - lastVer.current > 10000) { lastVer.current = Date.now(); lobbyApi.setVersion(code, UPDATE_NO).catch(() => {}); }
         setSnap(sn); fails = 0; setOffline(false);
         if (n % 4 === 0) lobbyApi.heartbeat(code).catch(() => {});
-        if (n % 2 === 0 || tabRef.current !== 'game') {
+        if (n % 2 === 0 || tabRef.current !== 'game' || sn.meta.state === 'playing') {   // while a game runs: every poll, so pings and speech bubbles come fast
           const [c, i] = await Promise.all([lobbyApi.getChat(code), lobbyApi.getInbox(code)]);
           if (!stop) { setChat(c); setInbox(i); }
         }
         if (sn.meta.game === 'werewolf' && sn.meta.state !== 'lobby') {   // Werewolf extras: pack chat, ghost chat, wills
           const myCard = sn.mine && sn.mine.round === sn.meta.round ? sn.mine : null;
           const iAmDead = !!(sn.ww && sn.ww.dead && sn.ww.dead[sn.me]);
+          const iAmMed = !!(myCard && myCard.role === 'medium');   // a living Medium reads the ghost chat too
           const tb = tabRef.current;
           if (n % 2 === 0 || tb === 'pack' || tb === 'ghost') {
             const [tm, gv] = await Promise.all([
               myCard && myCard.chatKey ? lobbyApi.getGroup(code, 'teamchat', myCard.chatKey) : Promise.resolve([]),
-              iAmDead ? lobbyApi.getGroup(code, 'graveyard') : Promise.resolve([]),
+              iAmDead || iAmMed ? lobbyApi.getGroup(code, 'graveyard') : Promise.resolve([]),
             ]);
             if (!stop) { setTeam(tm); setGrave(gv); }
           }
-          if (tb === 'notes' && sn.ww) {
-            const ids = Object.keys(sn.ww.dead || {}).filter((u) => u !== sn.me);
-            const got = {};
-            await Promise.all(ids.map(async (u) => { const r = await lobbyApi.getNote(code, u).catch(() => null); if (r && r.text) got[u] = r.text; }));
-            if (!stop) setWills(got);
+          if (sn.ww) {   // wills: read the note of every player who died (once), and show it to everybody
+            const deadIds = Object.keys(sn.ww.dead || {}).filter((u) => u !== sn.me);
+            if (willRound.current !== sn.meta.round) { willRound.current = sn.meta.round; willCache.current = {}; willShown.current = new Set(deadIds); setWills({}); setWillQ([]); }   // a new game (or I just came back): earlier deaths are in the log, no pop-ups
+            const need = deadIds.filter((u) => !(u in willCache.current));
+            if (need.length) {
+              await Promise.all(need.map(async (u) => { const r = await lobbyApi.getNote(code, u).catch(() => null); willCache.current[u] = (r && r.text) || ''; }));
+              if (!stop) setWills({ ...willCache.current });
+            }
+            const fresh = deadIds.filter((u) => !willShown.current.has(u) && u in willCache.current);
+            if (fresh.length && !stop) { fresh.forEach((u) => willShown.current.add(u)); setWillQ((q) => [...q, ...fresh]); }
           }
         }
       } catch (e) { fails++; if (fails >= 2) setOffline(true); }
@@ -2947,6 +3578,31 @@ function LobbyRoom({ lobby, roles, onExit }) {
     setNote('');
     lobbyApi.getNote(code, snap.me).then((r) => { if (r && r.text) setNote(r.text); }).catch(() => {});
   }, [snap && snap.meta && snap.meta.round, snap && snap.meta && snap.meta.state, snap && snap.meta && snap.meta.game]);
+  // sounds: a soft ping for a new public / team / ghost message from somebody else, a different one for a whisper
+  const pingRef = useRef({ ready: false, ids: {}, last: 0 });
+  useEffect(() => {
+    if (!snap) return;
+    const me0 = snap.me;
+    const lists = { chat, team, grave };
+    const P = pingRef.current;
+    let fresh = false; let whisper = false;
+    Object.keys(lists).forEach((k) => {
+      const l = lists[k];
+      const lastNow = l.length ? l[l.length - 1].id : '';
+      if (P.ready && lastNow && lastNow > (P.ids[k] || '')) {
+        l.filter((m) => m.id > (P.ids[k] || '') && m.uid !== me0 && !blocked[m.uid]).forEach(() => { fresh = true; });
+      }
+      P.ids[k] = lastNow;
+    });
+    const lastIn = inbox.length ? inbox[inbox.length - 1].id : '';
+    if (P.ready && lastIn && lastIn > (P.ids.inbox || '')) {
+      inbox.filter((m) => m.id > (P.ids.inbox || '') && m.from !== me0 && !blocked[m.from]).forEach(() => { whisper = true; });
+    }
+    P.ids.inbox = lastIn;
+    P.ready = true;
+    const nowMs = Date.now();
+    if ((fresh || whisper) && nowMs - P.last > 900) { P.last = nowMs; Sound.play(whisper ? 'whisper' : 'ping'); }
+  }, [chat, team, grave, inbox]);
   useEffect(() => { if (tab === 'chat') setSeenChat(lastId(chat)); }, [tab, chat]);
   useEffect(() => { if (tab === 'whisper' && peer) setSeenInbox((m) => ({ ...m, [peer]: lastId(inbox.filter((x) => x.from === peer || x.to === peer)) })); }, [tab, peer, inbox]);
 
@@ -2962,6 +3618,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
   const ww = isWw ? snap.ww : null;
   const wwOn = isWw && st !== 'lobby' && !!ww;
   const iAmDead = !!(wwOn && ww.dead && ww.dead[me]);
+  const iAmMedium = !!(wwOn && !iAmDead && mine && mine.role === 'medium');   // the Medium can talk with the dead
   const wwDefs = ww && ww.roleDefs ? Object.values(ww.roleDefs).map((d) => WW.defToRole(d, DEFAULT_ROLES)) : [];
   const roleById = (id) => wwDefs.find((r) => r.id === id) || DEFAULT_ROLES.find((r) => r.id === id) || DEFAULT_ROLES[0];
   // who may talk right now (the rules enforce this too)
@@ -2971,6 +3628,8 @@ function LobbyRoom({ lobby, roles, onExit }) {
     : (ww.silenced && ww.silenced[me]) ? (ww.silenced[me] === 'wendigo' ? 'You were kidnapped — you cannot talk today' : 'The Police silenced you today') : null;
   const nowS = lobbyApi.serverNow();
   const online = (p) => !p.seen || nowS - p.seen < 30000;
+  const hostP = players.find((p) => p.uid === meta.hostUid);
+  const hostOff = !!(hostP && hostP.seen && nowS - hostP.seen > 45000);
   const wrap = (fn) => async () => { setBusy(true); try { await fn(); } catch (e) { Alert.alert('Something went wrong', String((e && e.message) || e)); } setBusy(false); };
 
   const updateSettings = (patch) => {
@@ -2990,8 +3649,8 @@ function LobbyRoom({ lobby, roles, onExit }) {
     if (err) return Alert.alert('Roles', err);
     const used = list.filter((r) => (counts[r.id] || 0) > 0 || r.id === 'villager');
     const E = wwEngine(used.find((r) => r.id === 'villager'));
-    const st0 = WW.newGame({ players: players.map((p) => ({ uid: p.uid, name: p.name })), counts, roles: used, settings: { nightSecs: settings.nightSecs, discussSecs: settings.discussSecs, voteSecs: settings.voteSecs, revealRoles: settings.revealRoles } });
-    const g = WW.enterNight(st0, lobbyApi.serverNow());
+    const st0 = WW.newGame({ players: players.map((p) => ({ uid: p.uid, name: p.name })), counts, roles: used, settings: { nightSecs: settings.nightSecs, discussSecs: settings.discussSecs, voteSecs: settings.voteSecs, revealRoles: settings.revealRoles, trial: settings.trial !== false, trialSecs: settings.trialSecs || 20 } });
+    const g = WW.enterNight(TEST.active && TEST.myRole ? forceRole(st0, me, TEST.myRole) : st0, lobbyApi.serverNow());
     const roleDefs = {}; used.forEach((r) => { roleDefs[r.id] = WW.roleToDef(r); });
     await lobbyApi.wwBegin(code, (meta.round || 0) + 1, {
       roleDefs, cards: WW.privateCards(g), prompts: WW.nightPrompts(E, g), pub: WW.publicView(g, 0),
@@ -3000,7 +3659,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
   });
   const leave = () => Alert.alert(isHost ? 'Close the lobby?' : 'Leave the lobby?', isHost ? 'Everybody will be disconnected.' : 'You can join again with the code.', [
     { text: 'Stay', style: 'cancel' },
-    { text: isHost ? 'Close lobby' : 'Leave', style: 'destructive', onPress: async () => { try { await lobbyApi.leave(code, isHost); } catch (e) {} onExit(); } },
+    { text: isHost ? 'Close lobby' : 'Leave', style: 'destructive', onPress: async () => { AsyncStorage.removeItem(LAST_LOBBY_KEY).catch(() => {}); try { await lobbyApi.leave(code, isHost); } catch (e) {} onExit(); } },
   ]);
   const kick = (p) => Alert.alert(`Remove ${p.name}?`, 'They will not be able to rejoin this lobby.', [
     { text: 'Cancel', style: 'cancel' }, { text: 'Remove', style: 'destructive', onPress: () => lobbyApi.kick(code, p.uid).catch(() => {}) },
@@ -3029,7 +3688,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
     try {
       if (tab === 'chat') { await lobbyApi.sendChat(code, myName, text); setChat(await lobbyApi.getChat(code)); }
       else if (tab === 'pack') { await lobbyApi.sendGroup(code, 'teamchat', mine && mine.chatKey, myName, text); setTeam(await lobbyApi.getGroup(code, 'teamchat', mine && mine.chatKey)); }
-      else if (tab === 'ghost') { await lobbyApi.sendGroup(code, 'graveyard', null, myName, text); setGrave(await lobbyApi.getGroup(code, 'graveyard')); }
+      else if (tab === 'ghost') { await lobbyApi.sendGroup(code, 'graveyard', null, iAmMedium ? 'Medium' : myName, text); setGrave(await lobbyApi.getGroup(code, 'graveyard')); }
       else if (peer) { await lobbyApi.sendWhisper(code, peer, myName, text); setInbox(await lobbyApi.getInbox(code)); }
     } catch (e) { setDraft(text); Alert.alert('Could not send', String((e && e.message) || e)); }
   };
@@ -3067,7 +3726,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
 
   const wwLive = isWw && (st === 'playing' || st === 'revealed');
   const roleList = roles && roles.length ? roles : DEFAULT_ROLES;
-  const shareInvite = () => Share.share({ message: `Join my ${isWw ? 'Werewolf' : 'Impostor'} game in Anaxios! Open the game, choose Lobby mode and enter the code: ${code}` }).catch(() => {});
+  const shareInvite = () => shareText(`Join my ${isWw ? 'Werewolf' : 'Impostor'} game in Anaxios! Open the game, choose Lobby mode and enter the code: ${code}`).catch(() => {});
   const startErr = !isHost ? null : isWw ? WW.validateCounts(players.length, wwCountsFor(settings, players.length, roleList), roleList) : (players.length < 3 ? 'You need at least 3 players to start.' : null);
   const impSettings = (
     <>
@@ -3091,6 +3750,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
     <View style={{ flex: 1 }}>
       <View style={{ padding: 12, gap: 10 }}>
         <CodeBar code={code} onShare={shareInvite} />
+        {lobbyApi.configured && <TouchableOpacity activeOpacity={0.85} onPress={() => setWardrobe(true)} style={[s.row, { marginBottom: 0, paddingVertical: 8 }]}><Character av={(players.find((x) => x.uid === me) || {}).av} uid={me} size={40} /><Text style={[s.rowText, { flex: 1, fontSize: 15 }]}>My character &amp; shop</Text><Text style={s.link}>Customize ›</Text></TouchableOpacity>}
         <Segmented value={seg} onChange={setSeg} options={[{ id: 'players', label: `Players ${players.length}/${MAX_PLAYERS}` }, { id: 'settings', label: 'Settings', badge: startErr && isHost ? '!' : '', badgeColor: '#d6932b' }]} />
       </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 12, paddingBottom: 12 }}>
@@ -3098,13 +3758,16 @@ function LobbyRoom({ lobby, roles, onExit }) {
           <FadeUp key="pl" dy={10} style={{ alignItems: 'stretch' }}>
             <CardGrid cols={4} pad={24}>
               {players.map((p, i) => (
-                <PCard key={p.uid} delay={i * 40} name={`${p.name}${p.uid === me ? ' (you)' : ''}`} dim={!online(p)} on={p.uid === meta.hostUid}
+                <PCard key={p.uid} delay={i * 40} look={{ av: p.av, uid: p.uid }} name={`${p.name}${p.uid === me ? ' (you)' : ''}`} dim={!online(p)} on={p.uid === meta.hostUid}
                   sub={p.uid === meta.hostUid ? 'Host' : !online(p) ? 'offline' : `★ ${p.rating || 0}`} subColor={p.uid === meta.hostUid ? '#ffd66b' : undefined}
-                  onPress={isHost && p.uid !== me ? () => kick(p) : undefined} />
+                  onPress={isHost && p.uid !== me ? () => kick(p) : undefined}>
+                  {!TEST.active && <Text style={{ fontSize: 10, fontWeight: '700', color: p.ver && hostP && p.ver === hostP.ver ? '#7d83b5' : '#ffb15a' }}>{p.ver ? `v${APP_VERSION}.${p.ver}` : 'old app'}</Text>}
+                </PCard>
               ))}
               {players.length < MAX_PLAYERS && <InviteCard onPress={shareInvite} />}
             </CardGrid>
             {isHost && players.length > 1 && <Text style={[s.sub, { textAlign: 'center', fontSize: 12 }]}>Tap a player to remove them.</Text>}
+            {!TEST.active && players.some((p) => !p.ver || (hostP && p.ver !== hostP.ver)) && <Text style={[s.sub, { textAlign: 'center', fontSize: 12, color: '#ffb15a', marginTop: 6 }]}>⚠️ Some players run a different app version (orange) — they may miss new roles or screens. Ask them to update.</Text>}
           </FadeUp>
         ) : (
           <FadeUp key="se" dy={10} style={{ alignItems: 'stretch' }}>
@@ -3187,6 +3850,7 @@ function LobbyRoom({ lobby, roles, onExit }) {
       <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, gap: 10 }}>
         <TouchableOpacity onPress={() => setPeer(null)}><Text style={s.link}>‹ All</Text></TouchableOpacity>
         <Text style={[s.rowText, { flex: 1 }]}>{peerP.name}</Text>
+        <TouchableOpacity onPress={() => toggleWhisperSound(!whisperSound)}><Text style={s.link}>Sound {whisperSound ? 'on' : 'off'}</Text></TouchableOpacity>
         <TouchableOpacity onPress={() => Alert.alert(`Block ${peerP.name}?`, 'You will no longer see their messages.', [{ text: 'Cancel', style: 'cancel' }, { text: 'Block', style: 'destructive', onPress: () => { block(peerP.uid, peerP.name); setPeer(null); } }])}><Text style={{ color: '#ff8a8a', fontWeight: '700' }}>Block</Text></TouchableOpacity>
       </View>
       {bubbles(threadOf(peer), true)}
@@ -3195,6 +3859,10 @@ function LobbyRoom({ lobby, roles, onExit }) {
   ) : (
     <ScrollView contentContainerStyle={{ padding: 16 }}>
       <Text style={[s.sub, { textAlign: 'center', marginBottom: 10 }]}>Whisper privately — only you and that player can read it.</Text>
+      <View style={[s.row, { paddingVertical: 8 }]}>
+        <View style={{ flex: 1 }}><Text style={[s.rowText, { fontSize: 15 }]}>Whisper sound</Text><Text style={s.sub}>{whisperSound ? 'A sound plays when you get a whisper' : 'Silent — nobody near you will hear a whisper'}</Text></View>
+        <Switch value={whisperSound} onValueChange={toggleWhisperSound} />
+      </View>
       {others.length === 0 && <Text style={[s.sub, { textAlign: 'center' }]}>Nobody else is here yet.</Text>}
       {others.map((p) => (
         <TouchableOpacity key={p.uid} style={s.row} onPress={() => setPeer(p.uid)}>
@@ -3219,21 +3887,55 @@ function LobbyRoom({ lobby, roles, onExit }) {
     clearTimeout(noteTimer.current);
     noteTimer.current = setTimeout(() => { lobbyApi.saveNote(code, txt).catch(() => {}); }, 900);
   };
-  const willIds = Object.keys(wills);
+  // the game log: what happened in the village (public) and what happened to ME (private, with a 🔒), newest first
+  const logSections = (() => {
+    if (!wwOn) return [];
+    const pub = ww.log ? (Array.isArray(ww.log) ? ww.log : Object.values(ww.log)) : [];
+    const priv = mine && mine.notices ? Object.values(mine.notices) : [];
+    const by = {};
+    const add = (k, n, item) => { const key = `${k}${n}`; (by[key] = by[key] || { k, n, rows: [] }).rows.push(item); };
+    pub.forEach((e) => add(e.k, e.n, { t: e.t, priv: false }));
+    priv.forEach((t) => { const m = /^Night (\d+): (.*)$/.exec(String(t)); if (m) add('n', Number(m[1]), { t: m[2], priv: true }); });
+    return Object.values(by).sort((a, b) => (b.n * 2 + (b.k === 'd' ? 1 : 0)) - (a.n * 2 + (a.k === 'd' ? 1 : 0)));
+  })();
+  const deadWills = wwOn ? Object.keys(ww.dead || {}).filter((u) => u !== me && (wills[u] || '').length > 0) : [];
+  const logView = (
+    <View>
+      {deadWills.length > 0 && (
+        <View style={{ marginBottom: 12 }}>
+          <Text style={{ color: '#ffd66b', fontWeight: '800', fontSize: 13, marginBottom: 4 }}>📜 Wills of the fallen</Text>
+          {deadWills.map((u) => (
+            <TouchableOpacity key={u} activeOpacity={0.85} onPress={() => setWillQ([u])} style={[s.row, { flexDirection: 'column', alignItems: 'flex-start', marginBottom: 4, paddingVertical: 8, backgroundColor: '#3a3320', borderColor: '#9a7a2b' }]}>
+              <Text style={[s.rowText, { color: '#ffd66b', fontSize: 14 }]}>{(players.find((p) => p.uid === u) || {}).name || '?'}</Text>
+              <Text style={[s.rowText, { fontWeight: '400', fontSize: 13, marginTop: 2 }]} numberOfLines={2}>{wills[u]}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      )}
+      {logSections.length === 0 && <Text style={[s.sub, { textAlign: 'center', marginTop: 16 }]}>Nothing has happened yet. Deaths, votes and everything that happens to you will be listed here.</Text>}
+      {logSections.map((sec) => (
+        <View key={`${sec.k}${sec.n}`} style={{ marginBottom: 10 }}>
+          <Text style={{ color: sec.k === 'n' ? '#8ab4ff' : '#ffd66b', fontWeight: '800', fontSize: 13, marginBottom: 4 }}>{sec.k === 'n' ? `🌙 Night ${sec.n}` : `☀️ Day ${sec.n}`}</Text>
+          {sec.rows.map((r, i) => (
+            <View key={i} style={[s.row, { marginBottom: 4, paddingVertical: 8, backgroundColor: r.priv ? '#183a52' : '#262a4d', borderColor: r.priv ? '#3a7aa8' : undefined }]}>
+              <Text style={[s.rowText, { flex: 1, fontWeight: '400', fontSize: 14 }]}>{r.priv ? '🔒 ' : ''}{r.t}</Text>
+            </View>
+          ))}
+        </View>
+      ))}
+      {!!(mine && mine.role) && <Text style={[s.sub, { textAlign: 'center', marginTop: 4, fontSize: 12 }]}>You started as the {roleById(mine.role).name}. 🔒 = only you can see this.</Text>}
+    </View>
+  );
   const notesTab = (
     <ScrollView contentContainerStyle={{ padding: 16 }} keyboardShouldPersistTaps="handled">
+      <Segmented value={notesSeg} onChange={setNotesSeg} options={[{ id: 'log', label: 'Game log' }, { id: 'notes', label: 'My notes' }]} />
+      <View style={{ height: 12 }} />
+      {notesSeg === 'log' ? logView : (<>
       <Text style={[s.rowText, { marginBottom: 4 }]}>My notes</Text>
       <Text style={[s.sub, { lineHeight: 19, marginBottom: 8 }]}>Write your suspicions here. They save automatically. {iAmDead ? 'You are dead, so your notes are now locked and everybody can read them.' : 'Other players can read your notes only after you die — so think of it as your will.'}</Text>
       <TextInput style={[s.input, { minHeight: 140, textAlignVertical: 'top' }]} multiline placeholder="e.g. Sam was very quiet… Alex defended Jo twice…" placeholderTextColor="#777" maxLength={1000} editable={!iAmDead && !(ww && ww.over)} value={note} onChangeText={onNote} />
       <Text style={[s.sub, { textAlign: 'right', fontSize: 12 }]}>{note.length}/1000</Text>
-      <Text style={[s.rowText, { marginTop: 18, marginBottom: 6 }]}>Wills of the fallen</Text>
-      {willIds.length === 0 && <Text style={s.sub}>{wwOn && Object.keys(ww.dead || {}).length ? 'The dead left no notes.' : 'Nobody has died yet.'}</Text>}
-      {willIds.map((u) => (
-        <View key={u} style={[s.row, { flexDirection: 'column', alignItems: 'flex-start' }]}>
-          <Text style={[s.rowText, { color: '#ffd66b' }]}>{(players.find((p) => p.uid === u) || {}).name || '?'}{ww && ww.roles && ww.roles[u] ? ` — ${roleById(ww.roles[u]).name}` : ''}</Text>
-          <Text style={[s.rowText, { fontWeight: '400', fontSize: 15, marginTop: 4 }]}>{wills[u]}</Text>
-        </View>
-      ))}
+      </>)}
     </ScrollView>
   );
   const tabBtn = (id, label, badge) => (
@@ -3248,11 +3950,12 @@ function LobbyRoom({ lobby, roles, onExit }) {
     <View style={{ flex: 1 }}>
       {!(wwLive && tab === 'game') && <Header title={`Lobby ${code}`} onBack={leave} />}
       {offline && <Text style={{ backgroundColor: '#5a1b25', color: '#fff', textAlign: 'center', paddingVertical: 4 }}>Connection lost — reconnecting…</Text>}
+      {!offline && wwOn && st === 'playing' && !isHost && hostOff && <Text style={{ backgroundColor: '#5a4a14', color: '#fff', textAlign: 'center', paddingVertical: 4, fontSize: 12 }}>The host seems offline — the game continues when they are back</Text>}
       <View style={{ flex: 1 }}>
         {wwLive && (
           <View style={{ flex: 1, display: tab === 'game' ? 'flex' : 'none' }}>
             <WwPlay code={code} snap={snap} roleById={roleById} isHost={isHost} onAgain={startWw} onBack={wrap(() => lobbyApi.backToLobby(code))} onLeave={leave}
-              chat={visibleChat} talkBlock={talkBlock} onSend={sendPublic} goTab={setTab} introSeen={introSeen} setIntroSeen={setIntroSeen} />
+              chat={visibleChat} talkBlock={talkBlock} onSend={sendPublic} onWhisper={(uid) => { setPeer(uid); setTab('whisper'); }} goTab={setTab} introSeen={introSeen} setIntroSeen={setIntroSeen} />
           </View>
         )}
         {tab === 'game' && !wwLive && gameTab}
@@ -3269,17 +3972,39 @@ function LobbyRoom({ lobby, roles, onExit }) {
         )}
         {tab === 'ghost' && (
           <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-            <Text style={[s.sub, { textAlign: 'center', paddingTop: 10 }]}>Only the dead can read this. Talk about the game!</Text>
+            <Text style={[s.sub, { textAlign: 'center', paddingTop: 10 }]}>{iAmMedium ? '🕯️ You are the Medium. The dead can hear you, day and night — they only see the name “Medium”. Ask them what they know, and use it wisely.' : 'Only the dead can read this — and a living Medium, if there is one. Talk about the game!'}</Text>
             {bubbles(grave, false)}{composer}
           </KeyboardAvoidingView>
         )}
       </View>
+      {willQ.length > 0 && (() => {
+        const u = willQ[0]; const pl = players.find((p) => p.uid === u) || { name: 'A player' };
+        const close = () => setWillQ((q) => q.slice(1));
+        return (
+          <Overlay onClose={close}>
+            <View style={{ flex: 1, backgroundColor: 'rgba(6,7,22,0.94)', alignItems: 'center', justifyContent: 'center', padding: 22 }}>
+              <PopIn from={0.7} style={{ alignSelf: 'stretch' }}>
+                <View style={{ backgroundColor: '#2b2615', borderWidth: 2, borderColor: '#c9a24a', borderRadius: 20, padding: 20, alignItems: 'center', alignSelf: 'stretch' }}>
+                  <Character av={pl.av} uid={u} size={84} dead />
+                  <Text style={{ color: '#ffd66b', fontSize: 12, fontWeight: '800', letterSpacing: 1, marginTop: 10 }}>📜 THE WILL OF</Text>
+                  <Text style={{ color: '#fff', fontSize: 26, fontWeight: '900', marginBottom: 10, textAlign: 'center' }}>{pl.name}</Text>
+                  <ScrollView style={{ maxHeight: 260, alignSelf: 'stretch' }}>
+                    <Text style={{ color: '#f3e9c8', fontSize: 16, lineHeight: 23, textAlign: 'center' }}>{(wills[u] || '').trim() ? `“${wills[u].trim()}”` : `${pl.name} left no will.`}</Text>
+                  </ScrollView>
+                  <Btn title={willQ.length > 1 ? `Next will (${willQ.length - 1} more)` : 'Close'} onPress={close} style={{ marginTop: 16, alignSelf: 'stretch' }} />
+                </View>
+              </PopIn>
+            </View>
+          </Overlay>
+        );
+      })()}
+      {wardrobe && <View style={{ ...StyleSheet.absoluteFillObject, zIndex: 50, backgroundColor: '#0f1126' }}><CharacterScreen code={code} onBack={() => { setWardrobe(false); }} /></View>}
       {isHost && isWw && st === 'playing' && ww && ww.roleDefs ? <WwHostRunner key={meta.round} code={code} roleDefs={ww.roleDefs} /> : null}
       <View style={{ flexDirection: 'row', backgroundColor: '#1b1e3b' }}>
         {tabBtn('game', 'Game', 0)}{tabBtn('chat', 'Chat', unreadChat)}{tabBtn('whisper', 'Whisper', unreadWhisper)}
-        {isWw && st !== 'lobby' && tabBtn('notes', 'Notes', 0)}
+        {isWw && st !== 'lobby' && tabBtn('notes', wwOn ? 'Log' : 'Notes', 0)}
         {wwOn && mine && mine.chatKey && tabBtn('pack', 'Pack', 0)}
-        {wwOn && iAmDead && tabBtn('ghost', 'Ghosts', 0)}
+        {wwOn && (iAmDead || iAmMedium) && tabBtn('ghost', iAmMedium ? 'Spirits' : 'Ghosts', 0)}
       </View>
     </View>
   );
@@ -4457,8 +5182,6 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
     if (!selA) return;
     const pid = selA.player.id;
     let msg = `${selA.player.name} was voted out.`;
-    if (selA.role.winOnVote) msg += ` 🃏 ${selA.role.name} — the game continues!`;
-    game.assignments.forEach((a) => { if (a.role.winOnTarget && a.alive && a.target === pid) msg += ` ⚔️ ${a.player.name} (${a.role.name}) got their target!`; });
     setGame({
       assignments: game.assignments.map((a) => {
         if (a.player.id === pid) return { ...a, alive: false, votedOut: true };
@@ -4496,7 +5219,7 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
     let msg = '';
     if (t && t.alive) {
       t.alive = false; t.votedOut = false;
-      msg = `🗡️ ${me.player.name} (${me.role.name}) took down ${t.player.name}.`;
+      msg = `🗡️ ${me.player.name} took ${t.player.name} down with them.`;
       Sound.play('killed');
       A.forEach((a) => { if (a.alive && a.role.winOnTarget && !a.won && a.target === t.player.id) { a.role = villagerRole; msg += ` ⚔️ ${a.player.name} is now a Villager.`; } });
       if (needsRevenge(t)) queue.push(t.player.id);   // an Avenger killed by an Avenger gets a turn too
@@ -4532,10 +5255,14 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
   const selfOnly = !!(step && step.role.selfAction);
   // roles with canTargetSame === false (e.g. werewolf, hunter) cannot pick players holding the same role;
   // "picks a dead player" roles (Retributionist) choose among the dead; a ghost step shows everyone (the choice is ignored)
+  const docUsed = !!(step && !ghost && step.role.selfOnce && step.holders.some((h) => (find(h.id) || {}).selfHealed));   // a Doctor who already healed themselves once
+  const dousedNow = aliveList.filter((a) => a.doused);
   const targetList = step
     ? (ghost ? game.assignments
       : step.role.targetDead ? game.assignments.filter((a) => !a.alive)
-      : aliveList.filter((a) => step.role.canTargetSame !== false || (step.pack ? !PACK_IDS.includes(a.role.id) : a.role.id !== rid)))
+      : aliveList.filter((a) => (step.role.canTargetSame !== false || (step.pack ? !PACK_IDS.includes(a.role.id) : a.role.id !== rid))
+        && !(step.role.selfOnce && step.holders.some((h) => h.id === a.player.id && (find(h.id) || {}).selfHealed))   // Doctor: self-heal only once
+        && !(step.role.canIgnite && a.doused)))                                                                       // Arsonist: already doused
     : [];
   const perHolder = !!(step && step.role.perHolder && !ghost);      // e.g. 2 active Hunters = 2 targets
   const need = step ? Math.max(1, Math.min(perHolder ? step.holders.length : (step.role.targets || 1), targetList.length)) : 1;
@@ -4637,7 +5364,17 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
             )}
             {step.role.targetDead && (
               <View style={[s.row, { backgroundColor: '#262a4d' }]}>
-                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>🤫 Reminder: dead players should still sleep (eyes closed).</Text>
+                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>{rid === 'medium' ? '🕯️ After the choice, quietly wake that dead player so they can whisper a message to the Medium. The other dead players keep sleeping.' : '🤫 Reminder: dead players should still sleep (eyes closed).'}</Text>
+              </View>
+            )}
+            {docUsed && (
+              <View style={[s.row, { backgroundColor: '#262a4d' }]}>
+                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>🩺 The Doctor already used their one self-heal, so they can't be chosen again.</Text>
+              </View>
+            )}
+            {step.role.canIgnite && !ghost && (
+              <View style={[s.row, { backgroundColor: '#4a2410' }]}>
+                <Text style={[s.rowText, { flex: 1, fontWeight: '400' }]}>🛢️ Doused now: {dousedNow.length ? dousedNow.map((a) => a.player.name).join(', ') : 'nobody'}</Text>
               </View>
             )}
 
@@ -4679,6 +5416,12 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
                     );
                   })}
                 </View>
+                {step.role.canIgnite && !ghost && (
+                  <TouchableOpacity style={[s.row, picks.includes('self') && s.rowOn, dousedNow.length === 0 && { opacity: 0.5 }]} disabled={dousedNow.length === 0} onPress={() => setActions({ ...actions, [rid]: ['self'] })}>
+                    <Text style={[s.rowText, { flex: 1 }]}>🔥 Ignite — burn everyone doused</Text>
+                    {picks.includes('self') && <Text style={{ fontSize: 22 }}>🎯</Text>}
+                  </TouchableOpacity>
+                )}
                 <TouchableOpacity style={[s.row, picks.includes('none') && s.rowOn]} onPress={() => setActions({ ...actions, [rid]: ['none'] })}>
                   <Text style={[s.rowText, { flex: 1 }]}>No one / skip</Text>
                   {picks.includes('none') && <Text style={{ fontSize: 22 }}>🎯</Text>}
@@ -4725,6 +5468,7 @@ function Game({ game, setGame, roles, snap, registerSnap, onPersist, onExit, onR
               const names = ids.map((id) => find(id).player.name).join(st.role.id === 'transporter' ? ' ↔ ' : ', ');
               const line = st.ghost ? '👻 dead / unavailable — no effect'
                 : st.role.selfAction ? (acts.includes('self') ? '→ On alert' : '→ Stayed home')
+                : st.role.canIgnite && acts.includes('self') ? '→ 🔥 Ignited the fire'
                 : t ? `→ ${names}${st.role.id === 'seer' ? ` (${seenTeam(t.role)})` : ''}${st.role.id === 'police' ? ' (silenced tomorrow)' : ''}${st.role.id === 'wendigo' ? ' (kidnapped — can\'t talk tomorrow)' : ''}` : '→ No one';
               return (
                 <View key={st.role.id} style={[s.row, st.ghost && { opacity: 0.6 }]}>

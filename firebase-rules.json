@@ -80,10 +80,18 @@
           }
         },
         "graveyard": {
-          ".read": "auth != null && root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists()",
+          ".read": "auth != null && (root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists() || root.child('lobbies/' + $code + '/private/' + auth.uid + '/role').val() === 'medium')",
           "$id": {
-            ".write": "auth != null && !data.exists() && newData.child('text').isString() && newData.child('text').val().length <= 300 && newData.child('uid').val() === auth.uid && root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists()"
+            ".write": "auth != null && !data.exists() && newData.child('text').isString() && newData.child('text').val().length <= 300 && newData.child('uid').val() === auth.uid && (root.child('lobbies/' + $code + '/ww/dead/' + auth.uid).exists() || root.child('lobbies/' + $code + '/private/' + auth.uid + '/role').val() === 'medium')"
           }
+        },
+        "trial": {
+          "$n": {
+            "$uid": {
+              ".write": "auth != null && auth.uid === $uid && root.child('lobbies/' + $code + '/players/' + auth.uid).exists() && root.child('lobbies/' + $code + '/ww/phase').val() === 'trial' && root.child('lobbies/' + $code + '/ww/alive/' + auth.uid).exists() && root.child('lobbies/' + $code + '/ww/trial/target').val() !== auth.uid && (newData.child('v').val() === 'lynch' || newData.child('v').val() === 'spare')"
+            }
+          },
+          ".read": "auth != null && root.child('lobbies/' + $code + '/meta/hostUid').val() === auth.uid"
         }
       }
     },
@@ -99,7 +107,10 @@
         "rating"
       ],
       "$uid": {
-        ".write": "auth != null && auth.uid === $uid && (!newData.exists() || (newData.child('rating').val() >= (data.child('rating').exists() ? data.child('rating').val() : 0) && newData.child('rating').val() <= (data.child('rating').exists() ? data.child('rating').val() : 0) + 50))"
+        ".write": "auth != null && auth.uid === $uid && (!newData.exists() || (newData.child('rating').val() >= (data.child('rating').exists() ? data.child('rating').val() : 0) && newData.child('rating').val() <= (data.child('rating').exists() ? data.child('rating').val() : 0) + 50 && (!newData.child('coins').exists() || (newData.child('coins').val() >= 0 && newData.child('coins').val() <= (data.child('coins').exists() ? data.child('coins').val() : 0) + 150))))",
+        "avatar": {
+          ".validate": "newData.hasChildren(['h','o']) && newData.child('h').isString() && newData.child('o').isString() && newData.child('h').val().length <= 24 && newData.child('o').val().length <= 24 && (!newData.child('g').exists() || (newData.child('g').isString() && newData.child('g').val().length <= 24))"
+        }
       }
     }
   }

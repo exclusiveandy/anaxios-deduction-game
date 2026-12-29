@@ -376,3 +376,64 @@ Play on several phones: the host creates a lobby, shares the 5-letter code, play
 - Leaderboard page (Home and Account): your rank at the top, search by name, top 500 players. Ties share a rank.
 - Account button no longer has an icon; the Account page lists all rank tiers.
 - Fix: recording library clips could not be played. Clips are now saved as real audio bytes. Clips saved with update 22 are damaged: delete them and save again.
+
+## Update 24 - Character circle, final verdict, wardrobe + shop, chat ping
+- Online Werewolf: all players (up to 16) stand in a circle. Tap a character to whisper, vote, or (at night) pick a target. Recent chat shows as speech bubbles above the speaker. Dead players are crossed out, silenced players are marked MUTE.
+- Final verdict: the most-voted player walks to the middle of the circle ("on trial"). Everyone else votes Lynch or Spare. Lynch only if lynch votes beat spare votes (a tie spares). Host setting: on/off + trial length (default 20 s).
+- Characters: head + outfit (two stacked images). My character & shop is on the Account page, the Lobby home and inside a lobby.
+- Coins: 100 welcome coins, +15 per finished game, +25 more for a win. Spend them in the shop.
+- Your own art: drop images into `assets/characters/heads` and `assets/characters/outfits` (see `assets/characters/README.md`), then run `node scripts/build-characters.js`.
+- Sounds: new chat ping and whisper sound. The killed sound already played for every death (night kills and lynches).
+- Firebase: **publish the new `firebase-rules.json`** (new `trial` node, coin limits, avatar check).
+
+## Update 25 - Role card fix, whisper sound switch
+- Fix: the role card (and the player card / host controls) now open as a full-screen layer, so they can no longer end up at the bottom of the screen. The role card is also a bit smaller so everything fits.
+- New: "Whisper sound" switch in the Whisper tab (also "Sound on/off" inside a whisper chat). When off, whispers arrive silently. Saved on the phone.
+
+## Update 26 - Test mode (practice with computer players)
+- Werewolf > Online lobby > "Test mode". Choose 4–16 players, the roles (balanced or your own counts) and the role YOU want to try.
+- Computer players join a private lobby that lives only on your phone (`memFirebase.js` = in-memory database, `testBots.js` = the bots). Nothing goes to Firebase; no rating or coins are saved.
+- You are the host: the normal lobby, game, trial, chat and whisper screens are used, so you test the real thing.
+- Options: fast timers, bots chat, bots whisper to you, bots always vote for you (to test the trial / final verdict), their final verdict (random / lynch / spare).
+
+## Update 27 - Web version (GitHub Pages, cross-play with iPhone)
+Steps are in the chat answer. Short version:
+1. `npx expo install react-native-web react-dom @expo/metro-runtime`
+2. app.json: add `"web": { "bundler": "metro", "output": "single", "favicon": "./assets/icon.png" }` and `"experiments": { "baseUrl": "/anaxios-web" }` (use your Pages repo name).
+3. `npx expo export --platform web` then `node scripts/postweb.js /anaxios-web`
+4. Publish the `dist` folder to GitHub Pages (`npx gh-pages -d dist -t true -r https://github.com/YOUR_NAME/anaxios-web.git`).
+The web version has no Reverse game and no Google sign-in. The HOST of a game should not be an iPhone (Safari pauses pages when the screen locks).
+
+
+## Update 28 - headgear layer (two base faces)
+Characters now have three layers: outfit, face and headgear (drawn in that order).
+- New folder `assets/characters/faces` (the old `heads` folder is still read), new `assets/characters/headgear`.
+- The Character screen has three tabs: Faces, Headgear, Outfits. "None" headgear is always free.
+- Look is saved as `avatar: { h: face, o: outfit, g: headgear }` (profile and lobby player record).
+- `firebase-rules.json`: avatar now accepts an optional `g`. Publish the rules again.
+- Ids must be unique across faces, headgear and outfits (the build script skips duplicates and tells you).
+
+## Update 32 - secret news, reconnecting
+- Seer / Lookout / Hexer results ("secret news") now show in a blue card under the top bar during the day (tap to hide) and stay listed at the top of the Notes tab. Before, they were only inside the role card.
+- Lobby screen: "Return to my game" button (remembers the last lobby for 6 hours). Joining again with the same phone/browser puts you back with your role.
+- If your player record disappears while the game runs (dropped connection), the screen re-adds you automatically (up to 3 tries) instead of showing "removed". A player the host removed is not re-added.
+- Players see "The host seems offline — the game continues when they are back" when the host's phone stops responding.
+- Tip: signing in with Google (Account page) keeps the same player identity on every phone, so you can return from a new device.
+
+## Update 33 - private log, no role reveal, version
+- A dead player's role is no longer revealed (the host switch "Show a dead player's role" is now OFF by default). Vote / Avenger messages no longer name roles, in both the online and the moderator game.
+- Players are told privately when they were healed, protected by a Bodyguard, transported, silenced, kidnapped, killed (and by what), brought back to life…
+- New **Game log** (the Log tab, first segment): the public events (deaths, votes, trials) and, with a 🔒, everything that only happened to you ("Your target Ben is a TOWNIE", "You were healed", "You were transported"). "My notes" is the second segment.
+- Version shown in the main menu ("Version 1.2.0 · update 33") and next to every player in the lobby; orange = a different or missing version, with a warning for the host. Change `UPDATE_NO` in App.js with every update.
+
+## Update 34 – Wills shown to everybody
+- When a player is lynched or killed in an online Werewolf game, a pop-up "📜 The will of <name>" appears for ALL players (day or night) with the note the dead player wrote, or "left no will". Several deaths queue up ("Next will").
+- Rejoining mid-game does not replay old pop-ups. Wills stay re-openable at the top of the Log tab ("Wills of the fallen" – tap one to open it again).
+- Roles stay hidden unless the host turned on "reveal roles".
+- No rules change. `UPDATE_NO` is now 34.
+- The version now reads `1.2.34` (APP_VERSION `1.2` + UPDATE_NO) on Home and on lobby player cards. Bump `UPDATE_NO` each update.
+- Fix: a dead player no longer sees a night power prompt (e.g. a dead Transporter). The hidden decoy prompt is answered "none" automatically so the night timing leaks nothing. The engine already ignored dead players' actions.
+- Fix (trial/vote counting): the host now waits 2.5 s after the timer hits zero before counting night actions, votes and trial verdicts, so ballots sent in the last second are not lost.
+
+## Privacy policy page
+`scripts/privacy.html` is copied to `dist/privacy/index.html` by `node scripts/postweb.js /anaxios-deduction-game`, so after the usual web publish it lives at https://exclusiveandy.github.io/anaxios-deduction-game/privacy/ (use that link in Play Console → App content → Privacy policy). Edit the contact line in the file if you prefer an email.
