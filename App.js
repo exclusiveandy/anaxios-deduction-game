@@ -146,7 +146,7 @@ const ROLE_ASSETS = {
 
 /* ---------- constants & helpers ---------- */
 const APP_VERSION = '1.2';      // major.minor (app.json); the full version shown is APP_VERSION.UPDATE_NO, e.g. 1.2.34
-const UPDATE_NO = 34;          // bump with every update zip: shown in the menu and in the lobby so you can see who runs an old version
+const UPDATE_NO = 35;          // bump with every update zip: shown in the menu and in the lobby so you can see who runs an old version
 const PLAYERS_KEY = 'ww_players_v1';
 const ROLES_KEY = 'ww_roles_v1';
 const SEED_KEY = 'ww_roles_seed_v3';
@@ -303,7 +303,7 @@ const buildNightSteps = (assignments, night) => {
   assignments.forEach((a) => {
     const r = a.role;
     if (!r.hasAction) return;
-    if (!map[r.id]) map[r.id] = { role: r, holders: [], all: [] };
+    if (!map[r.id]) map[r.id] = { role: r.id === 'doctor' && !r.selfOnce ? { ...r, selfOnce: true } : r, holders: [], all: [] };   // the Doctor heals himself only once, even if the saved role is from an older version
     map[r.id].all.push(a.player);
     const can = !a.doomed && (r.actsWhenDead ? !a.alive : a.alive)
       && !(r.uses > 0 && (a.used || 0) >= r.uses) && night >= (r.startNight || 1) && !(r.targetDead && !anyDead);
@@ -2420,7 +2420,8 @@ function WwHostRunner({ code, roleDefs }) {
         const ids = Object.keys(WW.nightPrompts(E, st));   // everybody who got a prompt (also the decoy ones, so the end time leaks nothing)
         const cnt = Object.keys(subs).length;
         if (cnt !== R.ready) { R.ready = cnt; lobbyApi.wwPublish(code, { 'ww/ready': cnt }).catch(() => {}); }
-        if (has('skip') || now >= st.endsAt || ids.every((id) => subs[id])) {
+        // a short grace after the timer reaches zero: ballots sent in the last second still arrive and are counted
+        if (has('skip') || now >= st.endsAt + 2500 || ids.every((id) => subs[id])) {
           const r = WW.finishNight(E, st, subs, now);
           Object.keys(r.notices).forEach((uid) => { R.notices[uid] = [...(R.notices[uid] || []), ...r.notices[uid]]; touched.push(uid); });
           st = r.st; changed = true;
@@ -2432,7 +2433,7 @@ function WwHostRunner({ code, roleDefs }) {
         const alive = st.A.filter((a) => a.alive).map((a) => a.player.id);
         const cnt = Object.keys(subs).length;
         if (cnt !== R.ready) { R.ready = cnt; lobbyApi.wwPublish(code, { 'ww/ready': cnt }).catch(() => {}); }
-        if (has('skip') || now >= st.endsAt || alive.every((id) => subs[id])) {
+        if (has('skip') || now >= st.endsAt + 2500 || alive.every((id) => subs[id])) {
           const votes = {}; Object.keys(subs).forEach((u) => { votes[u] = subs[u] && subs[u].target; });
           st = WW.tallyVotes(E, st, votes, now); changed = true;
         }
@@ -2441,7 +2442,7 @@ function WwHostRunner({ code, roleDefs }) {
         const judges = st.A.filter((a) => a.alive && a.player.id !== st.trial.target).map((a) => a.player.id);
         const cnt = Object.keys(subs).length;
         if (cnt !== R.ready) { R.ready = cnt; lobbyApi.wwPublish(code, { 'ww/ready': cnt }).catch(() => {}); }
-        if (has('skip') || now >= st.endsAt || judges.every((id) => subs[id])) {
+        if (has('skip') || now >= st.endsAt + 2500 || judges.every((id) => subs[id])) {
           const verdicts = {}; Object.keys(subs).forEach((u) => { verdicts[u] = subs[u] && subs[u].v; });
           st = WW.finishTrial(E, st, verdicts, now); changed = true;
         }

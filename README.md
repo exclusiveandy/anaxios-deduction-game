@@ -437,3 +437,6 @@ Characters now have three layers: outfit, face and headgear (drawn in that order
 
 ## Privacy policy page
 `scripts/privacy.html` is copied to `dist/privacy/index.html` by `node scripts/postweb.js /anaxios-deduction-game`, so after the usual web publish it lives at https://exclusiveandy.github.io/anaxios-deduction-game/privacy/ (use that link in Play Console → App content → Privacy policy). Edit the contact line in the file if you prefer an email.
+
+## Update 35 – Doctor self-heal fix
+- The Doctor can heal himself only once in ALL modes (moderator, online lobby), even when the Doctor role saved on the phone/host comes from an older version without the "heal self once" flag (the rule is now forced for the role with id `doctor`). Version reads 1.2.35.
